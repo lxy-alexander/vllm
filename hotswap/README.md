@@ -139,3 +139,37 @@ git rebase upstream/main
 ```
 
 热更新代码全部在 hotswap/ 目录下，rebase 不会产生冲突。rebase 后先跑一遍 tests/e2e_llm.py eager 做冒烟测试，可以及早发现 vLLM 内部接口的变化，例如 pause_scheduler、probe_forward、cudagraph_manager.release_graphs、VllmBackend.\_\_call\_\_、compilation_config.traced_files。
+
+## 重启 vs 热更新：耗时对比
+
+脚本：bench/restart_vs_hot.py；原始数据：bench/results_2026-12-10.json。环境：H100 单卡，Qwen3-0.6B，取中位数。
+
+- 重启：重启 3 次（之前先预热 1 次，不计入）。
+- 热更新：每种改动 5 轮，每轮改一次再改回，共 10 次。
+
+"服务中断"的定义：
+
+- 重启：旧进程退出，再加上新进程从启动到能处理请求，也就是 import + 引擎初始化 + 第一个请求。
+- 热更新：hot_reload() 调用本身的耗时。这段时间里调度暂停，正在生成的请求不会丢。
+
+| 模式 | 改动 | 重启：服务中断 | 热更新：服务中断 | 加速 |
+|---|---|---|---|---|
+| eager | 调度器（check_stop） | 27.7 s | 0.027 s | 约 1000 倍 |
+| eager | 模型 forward | 27.7 s | 0.029 s | 约 950 倍 |
+| CUDA Graph（不编译） | 调度器 | 30.8 s | 0.035 s | 约 880 倍 |
+| CUDA Graph（不编译） | 模型 forward（需要重录图） | 30.8 s | 1.82 s | 约 17 倍 |
+| torch.compile（默认） | 调度器（编译缓存命中） | 33.0 s | 0.033 s | 约 1000 倍 |
+| torch.compile（默认） | 模型 forward | 52.8 s（缓存失效，全量重新编译） | 不支持，拒绝耗时 0.02 s | — |
+
+重启时间的组成（中位数）：
+
+| 模式 | 进程退出 | import vllm | 引擎初始化 | 第一个请求 |
+|---|---|---|---|---|
+| eager | 2.4 s | 13.9 s | 11.4 s | 0.015 s |
+| CUDA Graph | 2.4 s | 13.9 s | 14.4 s | 0.015 s |
+| compile（缓存命中） | 2.5 s | 14.2 s | 16.3 s | 0.009 s |
+| compile（重新编译） | 2.6 s | 14.3 s | 36.0 s | 0.010 s |
+
+热更新之后的第一个请求延迟和热更新之前一样（eager 和 graph 都是 0.011 到 0.013 s，compile 是 0.006 s），新代码没有带来额外开销。
+
+注意：import 慢主要是因为 home 目录在 NFS 上。模型越大，引擎初始化里加载权重、分配 KV cache、编译和录图的时间越长，重启成本会随之增加；而热更新的耗时基本不随模型变大（需要重录图时除外）。这里用的是 0.6B 的小模型，对重启来说是最有利的情况。

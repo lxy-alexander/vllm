@@ -1,0 +1,599 @@
+{
+ "summary": {
+  "eager": {
+   "restart": {
+    "downtime_s": 27.71,
+    "startup_s": 25.298,
+    "shutdown_s": 2.384,
+    "import_s": 13.92,
+    "init_s": 11.371,
+    "first_req_s": 0.015
+   },
+   "baseline_req_s": 0.012,
+   "hot_scheduler": {
+    "statuses": [
+     "committed"
+    ],
+    "reload_s": 0.027,
+    "reload_max_s": 0.031,
+    "next_req_s": 0.011,
+    "recaptured": 0,
+    "n": 10
+   },
+   "hot_model": {
+    "statuses": [
+     "committed"
+    ],
+    "reload_s": 0.029,
+    "reload_max_s": 0.03,
+    "next_req_s": 0.011,
+    "recaptured": 0,
+    "n": 10
+   }
+  },
+  "graph": {
+   "restart": {
+    "downtime_s": 30.838,
+    "startup_s": 28.405,
+    "shutdown_s": 2.438,
+    "import_s": 13.949,
+    "init_s": 14.401,
+    "first_req_s": 0.015
+   },
+   "baseline_req_s": 0.0119,
+   "hot_scheduler": {
+    "statuses": [
+     "committed"
+    ],
+    "reload_s": 0.035,
+    "reload_max_s": 0.04,
+    "next_req_s": 0.011,
+    "recaptured": 0,
+    "n": 10
+   },
+   "hot_model": {
+    "statuses": [
+     "committed"
+    ],
+    "reload_s": 1.816,
+    "reload_max_s": 1.868,
+    "next_req_s": 0.013,
+    "recaptured": 10,
+    "n": 10
+   }
+  },
+  "compile": {
+   "restart": {
+    "downtime_s": 32.981,
+    "startup_s": 30.495,
+    "shutdown_s": 2.476,
+    "import_s": 14.176,
+    "init_s": 16.274,
+    "first_req_s": 0.009
+   },
+   "restart_recompile": {
+    "downtime_s": 52.815,
+    "startup_s": 50.209,
+    "shutdown_s": 2.606,
+    "import_s": 14.267,
+    "init_s": 36.008,
+    "first_req_s": 0.01
+   },
+   "baseline_req_s": 0.0062,
+   "hot_scheduler": {
+    "statuses": [
+     "committed"
+    ],
+    "reload_s": 0.033,
+    "reload_max_s": 0.042,
+    "next_req_s": 0.006,
+    "recaptured": 0,
+    "n": 10
+   },
+   "hot_model": {
+    "statuses": [
+     "noop",
+     "rejected"
+    ],
+    "reload_s": 0.02,
+    "reload_max_s": 0.022,
+    "next_req_s": 0.006,
+    "recaptured": 0,
+    "n": 10
+   }
+  }
+ },
+ "raw": {
+  "eager": {
+   "restart": [
+    {
+     "import_s": 14.972629508934915,
+     "init_s": 11.852448044344783,
+     "first_req_s": 0.015945610590279102,
+     "startup_s": 26.876341253053397,
+     "shutdown_s": 2.3843142930418253,
+     "downtime_s": 29.260655546095222
+    },
+    {
+     "import_s": 13.877793149091303,
+     "init_s": 11.370843450073153,
+     "first_req_s": 0.014537917915731668,
+     "startup_s": 25.29790429165587,
+     "shutdown_s": 2.412400859873742,
+     "downtime_s": 27.71030515152961
+    },
+    {
+     "import_s": 13.91995735000819,
+     "init_s": 11.301776562351733,
+     "first_req_s": 0.014532049652189016,
+     "startup_s": 25.270327295176685,
+     "shutdown_s": 2.3672157521359622,
+     "downtime_s": 27.637543047312647
+    }
+   ],
+   "hot": {
+    "baseline_req_s": 0.01200310280546546,
+    "scheduler": [
+     {
+      "status": "committed",
+      "reload_s": 0.030697014648467302,
+      "next_req_s": 0.011510177049785852,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.028279343154281378,
+      "next_req_s": 0.011500478722155094,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.02778129931539297,
+      "next_req_s": 0.011550405994057655,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.027232960797846317,
+      "next_req_s": 0.013658070005476475,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.026704993098974228,
+      "next_req_s": 0.011664188001304865,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.02665696293115616,
+      "next_req_s": 0.01142166880890727,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.026506470050662756,
+      "next_req_s": 0.01136429701000452,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.02680222922936082,
+      "next_req_s": 0.011389677878469229,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.026660670060664415,
+      "next_req_s": 0.011492928955703974,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.02689076354727149,
+      "next_req_s": 0.011392463929951191,
+      "recaptured": false
+     }
+    ],
+    "model": [
+     {
+      "status": "committed",
+      "reload_s": 0.029537090100347996,
+      "next_req_s": 0.011466431431472301,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.028598229866474867,
+      "next_req_s": 0.01133529469370842,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.029013050254434347,
+      "next_req_s": 0.011333407834172249,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.028763384092599154,
+      "next_req_s": 0.011293819639831781,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.028573642950505018,
+      "next_req_s": 0.011378645896911621,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.028747104108333588,
+      "next_req_s": 0.011300426907837391,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.028531689196825027,
+      "next_req_s": 0.011298406403511763,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.028599246870726347,
+      "next_req_s": 0.011356477160006762,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.028563004918396473,
+      "next_req_s": 0.01137231569737196,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.02856773929670453,
+      "next_req_s": 0.011401345953345299,
+      "recaptured": false
+     }
+    ]
+   }
+  },
+  "graph": {
+   "restart": [
+    {
+     "import_s": 13.9030522829853,
+     "init_s": 14.26676989113912,
+     "first_req_s": 0.015271300915628672,
+     "startup_s": 28.219164434820414,
+     "shutdown_s": 2.437771022785455,
+     "downtime_s": 30.65693545760587
+    },
+    {
+     "import_s": 14.073725691065192,
+     "init_s": 14.664524802006781,
+     "first_req_s": 0.016485106199979782,
+     "startup_s": 28.788733690045774,
+     "shutdown_s": 2.5827447311021388,
+     "downtime_s": 31.371478421147913
+    },
+    {
+     "import_s": 13.949213568121195,
+     "init_s": 14.401231764815748,
+     "first_req_s": 0.01540179317817092,
+     "startup_s": 28.405007092747837,
+     "shutdown_s": 2.432847381103784,
+     "downtime_s": 30.83785447385162
+    }
+   ],
+   "hot": {
+    "baseline_req_s": 0.011863399296998978,
+    "scheduler": [
+     {
+      "status": "committed",
+      "reload_s": 0.0398300769738853,
+      "next_req_s": 0.011623905040323734,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.03656344301998615,
+      "next_req_s": 0.011479231994599104,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.035366220865398645,
+      "next_req_s": 0.011568893678486347,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.03538225404918194,
+      "next_req_s": 0.011454110965132713,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.03550213389098644,
+      "next_req_s": 0.01146530732512474,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.03525144932791591,
+      "next_req_s": 0.011443964205682278,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.035448532085865736,
+      "next_req_s": 0.011399088893085718,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.03508158167824149,
+      "next_req_s": 0.011520601343363523,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.0353955146856606,
+      "next_req_s": 0.01137358695268631,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.03523030085489154,
+      "next_req_s": 0.011430430691689253,
+      "recaptured": false
+     }
+    ],
+    "model": [
+     {
+      "status": "committed",
+      "reload_s": 1.4756232900545,
+      "next_req_s": 0.014215085189789534,
+      "recaptured": true
+     },
+     {
+      "status": "committed",
+      "reload_s": 1.820988236926496,
+      "next_req_s": 0.013156938832253218,
+      "recaptured": true
+     },
+     {
+      "status": "committed",
+      "reload_s": 1.815253703854978,
+      "next_req_s": 0.013094879686832428,
+      "recaptured": true
+     },
+     {
+      "status": "committed",
+      "reload_s": 1.8622354050166905,
+      "next_req_s": 0.013213659636676311,
+      "recaptured": true
+     },
+     {
+      "status": "committed",
+      "reload_s": 1.8678148640319705,
+      "next_req_s": 0.013282041996717453,
+      "recaptured": true
+     },
+     {
+      "status": "committed",
+      "reload_s": 1.8109981529414654,
+      "next_req_s": 0.013098190072923899,
+      "recaptured": true
+     },
+     {
+      "status": "committed",
+      "reload_s": 1.8137799710966647,
+      "next_req_s": 0.013010186143219471,
+      "recaptured": true
+     },
+     {
+      "status": "committed",
+      "reload_s": 1.8063690890558064,
+      "next_req_s": 0.013269907794892788,
+      "recaptured": true
+     },
+     {
+      "status": "committed",
+      "reload_s": 1.8186605740338564,
+      "next_req_s": 0.013384511694312096,
+      "recaptured": true
+     },
+     {
+      "status": "committed",
+      "reload_s": 1.8158368160948157,
+      "next_req_s": 0.013151457067579031,
+      "recaptured": true
+     }
+    ]
+   }
+  },
+  "compile": {
+   "restart": [
+    {
+     "import_s": 14.176208027172834,
+     "init_s": 16.27415181417018,
+     "first_req_s": 0.009872621856629848,
+     "startup_s": 30.495277334935963,
+     "shutdown_s": 2.486014088615775,
+     "downtime_s": 32.98129142355174
+    },
+    {
+     "import_s": 14.15539686800912,
+     "init_s": 16.317690783180296,
+     "first_req_s": 0.009450739715248346,
+     "startup_s": 30.521549394819885,
+     "shutdown_s": 2.4728833781555295,
+     "downtime_s": 32.994432772975415
+    },
+    {
+     "import_s": 14.219398399814963,
+     "init_s": 16.190899689216167,
+     "first_req_s": 0.009306345600634813,
+     "startup_s": 30.45344299217686,
+     "shutdown_s": 2.4760226402431726,
+     "downtime_s": 32.92946563242003
+    }
+   ],
+   "restart_recompile": [
+    {
+     "import_s": 14.156065108720213,
+     "init_s": 36.00808775424957,
+     "first_req_s": 0.010242769960314035,
+     "startup_s": 50.20858834218234,
+     "shutdown_s": 2.605991004034877,
+     "downtime_s": 52.814579346217215
+    },
+    {
+     "import_s": 14.266818818170577,
+     "init_s": 36.1634105197154,
+     "first_req_s": 0.010357399936765432,
+     "startup_s": 50.47402820922434,
+     "shutdown_s": 2.6003702683374286,
+     "downtime_s": 53.07439847756177
+    },
+    {
+     "import_s": 14.272097236011177,
+     "init_s": 35.683892987668514,
+     "first_req_s": 0.009389317128807306,
+     "startup_s": 49.99923541396856,
+     "shutdown_s": 2.61098446091637,
+     "downtime_s": 52.61021987488493
+    }
+   ],
+   "hot": {
+    "baseline_req_s": 0.006195735186338425,
+    "scheduler": [
+     {
+      "status": "committed",
+      "reload_s": 0.04179568123072386,
+      "next_req_s": 0.005993578117340803,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.03459728788584471,
+      "next_req_s": 0.0057729012332856655,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.033293545711785555,
+      "next_req_s": 0.005729366093873978,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.032726796343922615,
+      "next_req_s": 0.0057386369444429874,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.03319539688527584,
+      "next_req_s": 0.005730667617172003,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.03313913382589817,
+      "next_req_s": 0.005703661125153303,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.03309517074376345,
+      "next_req_s": 0.005704832728952169,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.03274075500667095,
+      "next_req_s": 0.005739136133342981,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.03264339221641421,
+      "next_req_s": 0.005685357842594385,
+      "recaptured": false
+     },
+     {
+      "status": "committed",
+      "reload_s": 0.03265902400016785,
+      "next_req_s": 0.0057242619805037975,
+      "recaptured": false
+     }
+    ],
+    "model": [
+     {
+      "status": "rejected",
+      "reload_s": 0.022146298084408045,
+      "next_req_s": 0.00565292639657855,
+      "recaptured": false
+     },
+     {
+      "status": "noop",
+      "reload_s": 0.01860254816710949,
+      "next_req_s": 0.005568220745772123,
+      "recaptured": false
+     },
+     {
+      "status": "rejected",
+      "reload_s": 0.021095591131597757,
+      "next_req_s": 0.0055819167755544186,
+      "recaptured": false
+     },
+     {
+      "status": "noop",
+      "reload_s": 0.01867326721549034,
+      "next_req_s": 0.005576052702963352,
+      "recaptured": false
+     },
+     {
+      "status": "rejected",
+      "reload_s": 0.021042202599346638,
+      "next_req_s": 0.005564118269830942,
+      "recaptured": false
+     },
+     {
+      "status": "noop",
+      "reload_s": 0.018615666776895523,
+      "next_req_s": 0.005542772822082043,
+      "recaptured": false
+     },
+     {
+      "status": "rejected",
+      "reload_s": 0.02105082292109728,
+      "next_req_s": 0.005570430774241686,
+      "recaptured": false
+     },
+     {
+      "status": "noop",
+      "reload_s": 0.01872776309028268,
+      "next_req_s": 0.005573045928031206,
+      "recaptured": false
+     },
+     {
+      "status": "rejected",
+      "reload_s": 0.021196899935603142,
+      "next_req_s": 0.005594820715487003,
+      "recaptured": false
+     },
+     {
+      "status": "noop",
+      "reload_s": 0.018530244007706642,
+      "next_req_s": 0.005530426278710365,
+      "recaptured": false
+     }
+    ]
+   }
+  }
+ }
+}
