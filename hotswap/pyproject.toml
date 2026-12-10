@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-hotswap"
+version = "0.1.0"
+description = "Hot code reload for vLLM (keep weights, KV cache and requests)"
+requires-python = ">=3.10"
+
+[project.entry-points."vllm.general_plugins"]
+hotswap = "vllm_hotswap.plugin:register"
+
+[project.entry-points."vllm.endpoint_plugins"]
+hotswap = "vllm_hotswap.http:HotSwapEndpoint"
+
+[tool.setuptools]
+packages = ["vllm_hotswap"]
