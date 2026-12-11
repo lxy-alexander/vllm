@@ -23,9 +23,20 @@ TRACED_FILES: set[str] = set()
 
 
 def _install_engine(mod) -> None:
+    from . import auto
     from .engine import hot_reload
 
     mod.EngineCore.hot_reload = hot_reload
+    add_request = mod.EngineCore.add_request
+    if auto.enabled() and not getattr(add_request, "_hotswap", False):
+
+        @functools.wraps(add_request)
+        def wrapped(self, *args, **kwargs):
+            auto.maybe_reload(self)
+            return add_request(self, *args, **kwargs)
+
+        wrapped._hotswap = True
+        mod.EngineCore.add_request = wrapped
 
 
 def _install_backend(mod) -> None:

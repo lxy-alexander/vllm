@@ -41,6 +41,20 @@ curl -X POST localhost:8000/hot_reload -d '{}'
 - VLLM_PLUGINS=hotswap：放行这个插件的 HTTP 接口。注意这个变量同时是 general plugin 的白名单，列出的名字之外的插件都不会加载。
 - --enforce-eager：可选。在 compile 模式下，被编译进图的文件不能热换（见后文），所以频繁修改模型代码时建议打开它，或者使用 -O0。
 
+### 自动模式：保存即生效，不用调用 /hot_reload
+
+```
+VLLM_HOTSWAP_AUTO=1 VLLM_PLUGINS=hotswap vllm serve Qwen/Qwen3-0.6B \
+    --enforce-eager
+```
+
+- VLLM_HOTSWAP_AUTO=1：打开自动模式。engine core 里会起一个后台线程，每 0.2 s 检查一次已加载的源文件的修改时间（约 800 个文件，耗时约 1 ms）。
+- VLLM_HOTSWAP_POLL_S：可选，检查间隔，默认 0.2 s。
+
+发现文件被改过之后，下一个到达的普通请求在被调度之前，会先执行一次热更新（和 POST /hot_reload 用的是同一套事务），然后用新代码处理这个请求。所以只需要：改代码，保存，正常发请求。
+
+注意：保存后 0.2 s 内发出的请求，可能还没被检测到，会跑旧代码。另外，被拒绝的改动（例如编译区代码）只会尝试一次，并在日志里打印原因，直到文件再次改动。
+
 接口返回 200 表示 committed / noop / dry_run，409 表示被拒绝或已回滚，400 表示参数错误。
 
 可选参数（vllm_hotswap/txn.py 中的 Options）：

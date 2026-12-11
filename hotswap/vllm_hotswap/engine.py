@@ -72,7 +72,10 @@ def run(core: Any, opts_dict: dict | None) -> dict:
         report["status"] = status
         report.update(extra)
         report["total_s"] = round(time.perf_counter() - t0, 4)
-        logger.warning("hot_reload %s: %s in %.3fs", txn_id, status, report["total_s"])
+        errors = "; ".join(str(e.get("error", e) if isinstance(e, dict) else e)
+                           for e in report.get("errors", []))[:500]
+        logger.warning("hot_reload %s: %s in %.3fs%s", txn_id, status,
+                       report["total_s"], f" ({errors})" if errors else "")
         return report
 
     timeout = opts.timeout
