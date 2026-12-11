@@ -15,6 +15,7 @@ GPU-level dependency classes of a changed file:
 
 from __future__ import annotations
 
+import gc
 import os
 import sys
 import time
@@ -112,21 +113,27 @@ def prepare(worker: Any, txn_id: str, opts: dict) -> dict:
                 f"{sorted(traced)}; hot reload of compiled code is not supported "
                 "(restart, or serve with -O0 / --enforce-eager while editing them)"
             )
+        rebuild = False
         if out["init_changed"] and not t.opts.allow_init_change:
             live = _model_classes(runner)
             hit = [q for q in out["init_changed"] if q.split(".")[0] in live]
             if hit:
-                raise _txn.PatchError(
-                    f"__init__ changed for classes with live instances: {hit}. "
-                    "Existing modules would keep their old structure; restart, "
-                    "or pass allow_init_change=True if __init__ only changed "
-                    "behaviour that is re-read at call time"
-                )
+                # Live modules were built by the old __init__: rebuild the model
+                # with the new code, keeping the process and the KV cache.
+                reason = _cannot_rebuild(runner)
+                if reason:
+                    raise _txn.PatchError(
+                        f"__init__ changed for classes with live instances: {hit}; "
+                        f"the model cannot be rebuilt in place ({reason}): restart"
+                    )
+                rebuild = True
         recapture = False
         if changed and _has_cudagraphs(runner):
-            recapture = bool(changed & _trace_forward_files(runner))
+            recapture = rebuild or bool(changed & _trace_forward_files(runner))
         t.extra["recapture"] = recapture
+        t.extra["rebuild"] = rebuild
         out["recapture"] = recapture
+        out["rebuild"] = rebuild
         return out
 
     return _txn.run_phase(txn_id, "prepare", fn, opts=opts, role=_role(worker))
@@ -159,6 +166,10 @@ def finalize(worker: Any, txn_id: str) -> dict:
         global _forward_files
         _forward_files = None  # new code may run different files
         runner = _runner(worker)
+        if t.extra.get("rebuild"):
+            tic = time.perf_counter()
+            _rebuild_model(worker, t)
+            t.timings["rebuild_s"] = time.perf_counter() - tic
         if t.extra.get("recapture"):
             t.extra["recaptured"] = True
             t.timings["recapture_s"] = _recapture(runner)
@@ -167,7 +178,8 @@ def finalize(worker: Any, txn_id: str) -> dict:
         if err is not None:
             raise RuntimeError(f"forward probe failed with the new code: {err}")
         t.timings["probe_s"] = time.perf_counter() - tic
-        return {"recaptured": bool(t.extra.get("recaptured"))}
+        return {"recaptured": bool(t.extra.get("recaptured")),
+                "rebuilt": "old_model" in t.extra}
 
     return _txn.run_phase(txn_id, "finalize", fn, role=_role(worker))
 
@@ -177,6 +189,10 @@ def abort(worker: Any, txn_id: str) -> dict:
         global _forward_files
         t.abort()
         _forward_files = None
+        if "old_model" in t.extra:
+            _restore_model(worker, t)
+        elif t.extra.get("rebuild"):
+            _free_memory()  # a failed build, once its traceback is gone
         if t.extra.get("recaptured"):
             # The graphs hold the rolled-back code's kernels: capture again.
             _recapture(_runner(worker))
@@ -188,4 +204,113 @@ def abort(worker: Any, txn_id: str) -> dict:
 
 
 def finish(worker: Any, txn_id: str) -> dict:
-    return _txn.run_phase(txn_id, "finish", lambda t: t.finish(), role=_role(worker))
+    def fn(t: _txn.Transaction) -> None:
+        t.finish()
+        if t.extra.pop("old_model", None) is not None:
+            # The rebuilt model is final: free the old one's weights.
+            t.extra.clear()
+            _free_memory()
+
+    return _txn.run_phase(txn_id, "finish", fn, role=_role(worker))
+
+
+# ---------------------------------------------------------------------------
+# Rebuild: when __init__ changed, live modules have the old structure. Build a
+# new model with the new code, load its weights, bind the *existing* KV cache to
+# its attention layers and swap it in. The old model is kept until the
+# transaction finishes, so a failure restores it exactly.
+# ---------------------------------------------------------------------------
+
+
+def _cannot_rebuild(runner: Any) -> str | None:
+    cfg = runner.vllm_config
+    if runner.lora_config is not None:
+        return "LoRA"
+    if getattr(runner, "speculator", None) is not None:
+        return "speculative decoding"
+    if cfg.model_config.is_multimodal_model:
+        return "multimodal model"
+    if cfg.parallel_config.enable_eplb:
+        return "EPLB"
+    if _compiled_traced_files(runner) != set():
+        return "torch.compile (serve with --enforce-eager or -O0)"
+    if getattr(runner, "kv_caches_by_layer", None) is None:
+        return "KV cache not initialized"
+    return None
+
+
+def _model_holders(worker: Any) -> list[Any]:
+    """Objects that may hold a direct reference to the model."""
+    w = _unwrap(worker)
+    runner = w.model_runner
+    holders = [w, runner]
+    for v in list(vars(runner).values()):
+        if hasattr(v, "__dict__") and not isinstance(v, torch.nn.Module | torch.Tensor):
+            holders.append(v)
+    return holders
+
+
+def _swap_refs(worker: Any, old: Any, new: Any) -> list[str]:
+    swapped = []
+    for holder in _model_holders(worker):
+        for k, v in list(vars(holder).items()):
+            if v is old:
+                setattr(holder, k, new)
+                swapped.append(f"{type(holder).__name__}.{k}")
+    return swapped
+
+
+def _rebuild_model(worker: Any, t: _txn.Transaction) -> None:
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.model_loader import get_model_loader
+    from vllm.v1.worker.gpu.attn_utils import bind_kv_caches
+
+    runner = _runner(worker)
+    cfg = runner.vllm_config
+    ctx = cfg.compilation_config.static_forward_context
+    old = runner.model
+    saved_ctx = dict(ctx)
+    old_ids = {id(m) for m in old.modules()}
+    for name in [k for k, v in ctx.items() if id(v) in old_ids]:
+        del ctx[name]
+    torch.accelerator.synchronize()
+    try:
+        with set_current_vllm_config(cfg):
+            new = get_model_loader(cfg.load_config).load_model(
+                vllm_config=cfg, model_config=cfg.model_config
+            )
+        groups = [g for gs in runner.attn_groups for g in gs]
+        bind_kv_caches(dict(runner.kv_caches_by_layer), ctx, runner.kv_cache_config,
+                       cfg, groups)
+    except BaseException:
+        ctx.clear()
+        ctx.update(saved_ctx)
+        raise
+    t.extra["old_model"] = old
+    t.extra["saved_ctx"] = saved_ctx
+    t.extra["swapped"] = _swap_refs(worker, old, new)
+    t.extra["new_model"] = new
+
+
+def _restore_model(worker: Any, t: _txn.Transaction) -> None:
+    runner = _runner(worker)
+    ctx = runner.vllm_config.compilation_config.static_forward_context
+    _swap_refs(worker, t.extra["new_model"], t.extra["old_model"])
+    ctx.clear()
+    ctx.update(t.extra["saved_ctx"])
+    t.extra.pop("new_model")
+    t.extra.pop("old_model")
+    _free_memory()
+
+
+def _free_memory() -> None:
+    # vLLM freezes the GC heap after startup (freeze_gc_heap); the model built
+    # at startup is in it, and its reference cycles (e.g. param.weight_loader
+    # bound to its layer) are only collectable once unfrozen.
+    frozen = gc.get_freeze_count() > 0
+    if frozen:
+        gc.unfreeze()
+    gc.collect()
+    if frozen:
+        gc.freeze()
+    torch.accelerator.empty_cache()

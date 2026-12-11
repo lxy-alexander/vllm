@@ -23,11 +23,7 @@ ROOT = os.path.dirname(vllm.__file__)
 QWEN3 = os.path.join(ROOT, "model_executor/models/qwen3.py")
 SCHED_UTILS = os.path.join(ROOT, "v1/core/sched/utils.py")
 
-FWD_OLD = (
-    "            input_ids, positions, intermediate_tensors, inputs_embeds\n"
-    "        )\n"
-    "        return hidden_states\n"
-)
+FWD_OLD = "        return hidden_states\n\n    def compute_logits(\n"
 STOP_OLD = "or request.num_output_tokens >= request.max_tokens\n"
 INIT_OLD = "        self.mlp = Qwen3MLP(\n"
 
@@ -125,11 +121,19 @@ def main():
         out = gen(llm)
     record("worker_fault_rollback", r["status"] == "rolled_back" and out == base, r)
 
-    # 6. Structural (__init__) change of a live module -> rejected.
+    # 6. __init__ change of a live module: the model is rebuilt in place, except
+    # when it is compiled into the torch.compile graph (rejected).
     with edited(QWEN3, INIT_OLD, "        self.hs_new_attr = 1\n" + INIT_OLD):
         r = reload()
         out = gen(llm)
-    record("init_change_rejected", r["status"] == "rejected" and out == base, r)
+    if MODE == "compile":
+        record("init_change_rejected", r["status"] == "rejected" and out == base, r)
+    else:
+        r2 = reload()  # file restored: rebuilt again with the original code
+        rebuilt = any(f.get("rebuilt") for f in r["phases"].get("finalize", []))
+        record("init_change_rebuilt", r["status"] == "committed" and rebuilt
+               and out == base and r2["status"] == "committed" and gen(llm) == base,
+               r)
 
     # 7. Nothing changed -> noop; output identical to before any swap.
     r = reload()
