@@ -15,7 +15,34 @@ def hot_reload(llm: Any, **options: Any) -> dict | list[dict]:
     if core is not None and hasattr(core, "hot_reload"):  # in-process engine
         out = core.hot_reload(options)
         return out.result() if isinstance(out, Future) else out
+    watch_engine_death(client)
     return client.call_utility("hot_reload", options)
+
+
+def watch_engine_death(client: Any) -> None:
+    """Make a dead engine process (new code may exit it) raise
+    EngineDeadError in the threads waiting on it. The sync client only sets
+    a flag: LLM.generate and call_utility would wait forever."""
+    import threading
+    import time
+
+    resources = getattr(client, "resources", None)
+    if (resources is None or not hasattr(client, "outputs_queue")
+            or getattr(client, "_hotswap_watched", False)):
+        return
+    client._hotswap_watched = True
+
+    def watch() -> None:
+        from vllm.v1.engine.exceptions import EngineDeadError
+
+        while not resources.engine_dead:
+            time.sleep(0.5)
+        client.outputs_queue.put_nowait(EngineDeadError())
+        for future in list(client.utility_results.values()):
+            if not future.done():
+                future.set_exception(EngineDeadError())
+
+    threading.Thread(target=watch, daemon=True, name="hotswap-engine-death").start()
 
 
 async def call_all(engine_client: Any, method: str, *args: Any) -> list[Any]:

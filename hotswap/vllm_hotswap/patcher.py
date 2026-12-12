@@ -950,15 +950,21 @@ class Patcher:
         changed = {q for q, codes in old.items() if digest(codes) != digest(new.get(q, []))}
         if not changed or path is None:
             return
-        for f in all_objects():
-            if type(f) is not types.FunctionType or f.__code__.co_filename != path:
-                continue
+        past = _PAST_NESTED.setdefault(path, {})
+        for q in changed:
+            for c in old[q]:
+                past[id(c)] = c
+        codes = [c for c in past.values() if c.co_qualname in changed]
+        for c in codes:  # kept below only while a function still runs it
+            del past[id(c)]
+        for f in functions_of(codes):
             code = f.__code__
-            if code.co_qualname not in changed:
+            if code.co_filename != path or code.co_qualname not in changed:
                 continue
             cands = new.get(code.co_qualname, [])
             if any(_code_digest(c) == _code_digest(code) for c in cands):
                 continue  # already made from the new code
+            past[id(code)] = code  # (a rollback gives it back to f)
             # same captured variables and parameters (defaults belong to the
             # function object, made when the factory ran)
             fits = [c for c in cands if _same_interface(c, code)]
@@ -1131,6 +1137,29 @@ def all_objects() -> list[Any]:
     objs = gc.get_objects()
     gc.freeze()
     return objs
+
+
+#: path -> {id: code}: nested code objects of earlier versions of the file
+#: still run by functions made at runtime (left stale).
+_PAST_NESTED: dict[str, dict[int, types.CodeType]] = {}
+
+
+def functions_of(codes: list[types.CodeType]) -> list[types.FunctionType]:
+    """The function objects running these code objects (a C-level scan of
+    the GC heap, frozen objects included)."""
+    import gc
+
+    if not codes:
+        return []
+    frozen = gc.get_freeze_count()
+    if frozen:
+        gc.unfreeze()
+    try:
+        refs = gc.get_referrers(*codes)
+    finally:
+        if frozen:
+            gc.freeze()
+    return [r for r in refs if type(r) is types.FunctionType]
 
 
 def iter_instances(classes: set[type]) -> Iterator[Any]:

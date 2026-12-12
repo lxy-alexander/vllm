@@ -1,5 +1,7 @@
 # vllm-hotswap：vLLM 代码热更新
 
+主要用途是 RSI / 自动优化循环：在一个常驻引擎上快速试候选改动（见"RSI 试验运行时"）。下面的底层接口也可以直接用。
+
 不重启 vLLM，把改过的 Python 代码（模型 forward、调度器、采样、注意力后端等）换进正在服务的引擎。权重和 NCCL 通信组保持不动。
 
 定位是开发工具：改代码后不用重启就能看结果。真正改到代码时，已经用旧代码跑过的请求默认会被中止，前缀缓存、KV 和 encoder cache 会清空，之后的请求从头用新代码计算，结果和重启后一致。
@@ -17,7 +19,94 @@
 - vllm.general_plugins / hotswap：在 engine core 上挂 hot_reload 工具方法；在 worker 上记录 Dynamo 追踪过的文件。
 - vllm.endpoint_plugins / hotswap：提供 HTTP 接口 POST /hot_reload，需要 VLLM_PLUGINS 显式放行。
 
-## 使用
+## RSI 试验运行时（推荐入口）
+
+给自动优化循环（agent、搜索）用：每一轮提交一个候选改动，一次调用完成"应用、评估、退回"，返回结构化结果。实现在 vllm_hotswap/rsi.py。
+
+```
+python -m vllm_hotswap.rsi --model Qwen/Qwen3-0.6B \
+    --llm '{"enforce_eager": true, "gpu_memory_utilization": 0.4}' \
+    --eval '{"repeats": 5}' \
+    --journal rsi_journal.jsonl \
+    --port 8765
+```
+
+- --llm：传给 LLM(...) 的参数，JSON。
+- --eval：评估设置，JSON 或 @文件，字段见下表。
+- --allow / --deny：候选可以改的文件（相对源码根目录的通配符），默认只允许 vllm/**.py；vllm_hotswap 自身总是禁止改。
+- --journal：每次试验追加一行 JSON。
+
+启动时先生成参考输出（贪心，固定长度），再测一遍基线速度，然后打印 RSI_READY。之后的接口：
+
+| 接口 | 作用 |
+|---|---|
+| POST /trial | 试一个候选：{"diff": "git diff 的内容"} 或 {"files": {"相对路径": "新内容"}}；可带 expect、perf、label |
+| POST /preview | 只预估代价（dry run），不改任何东西：返回 predicted_action（python / graphs / compile / rebuild / restart） |
+| POST /accept | {"id": 试验 id}，把这个候选定为新基线；可带 "cold": true，用新进程冷启动再核对一遍 |
+| POST /rebaseline | 退回基线代码，重测基线速度（GPU 频率漂移时用） |
+| GET /status | 当前基线、参考噪声、启动耗时、评估设置 |
+
+Python 里也可以直接用：
+
+```
+from vllm_hotswap.rsi import Runtime
+
+rt = Runtime("Qwen/Qwen3-0.6B", {"enforce_eager": True})
+res = rt.trial({"diff": diff_text})
+if res["verdict"] == "better":
+    rt.accept(res["id"])
+```
+
+一次试验做的事：
+
+1. 检查路径是否在白名单里，把候选写到磁盘上。
+2. 热更新进引擎（和 hot_reload 是同一套事务）。代价按改动类型从低到高：只换 Python 代码、重录 CUDA Graph、重新编译、重建模型；只能重启才生效的改动（例如改了调度器 \_\_init\_\_），自动按磁盘上的代码重启引擎。
+3. 正确性：把参考输出接在 prompt 后面，用 prompt_logprobs 一次算出每个位置上参考 token 的 logprob（teacher forcing），和启动时的参考比较。不受"前面生成的 token 已经不同"影响，每个位置都能比到。
+4. 速度：正确性通过后，跑固定的合成负载（默认一组 decode 为主、一组 prefill 为主），每次前清空前缀缓存，重复多次取中位数，和基线比较。变化小于噪声带（基线和候选各自重复测量的半极差的 2 倍，且不小于 min_effect）就算"不变"。
+5. 把磁盘上的文件恢复成基线。引擎里仍然跑着候选代码，直到下一次试验（"延迟退回"）：下一次热更新从这个候选直接换到下一个候选，每轮只换一次代码；刚测过的候选被接受时也不用再换。
+6. 写日志，返回结果。
+
+返回结果的 verdict：
+
+| verdict | 含义 |
+|---|---|
+| better | 正确，至少一组负载变快，没有变慢的 |
+| worse | 正确，至少一组变慢，没有变快的 |
+| mixed | 正确，有快有慢 |
+| same | 正确，速度变化都在噪声内 |
+| incorrect | logprob 偏差超过 logprob_tol，或 top-1 翻转（不算近似平局）超过 max_flips；不再测速度 |
+| unmeasured | perf=false 时，正确性通过（或 expect="any"） |
+| rejected | 热更新被拒绝（语法错误、结构性改动等），errors 里是原因 |
+| crashed | 新代码在热更新的预演、探测前向或评估中抛异常（已回滚，引擎继续用），或让进程退出（自动重启到基线代码） |
+
+expect="any" 表示这次改动本来就会改变数值（例如换采样算法），正确性照样算出来写进结果，但不作为是否通过的条件。
+
+评估设置（--eval，vllm_hotswap/rsi.py 中的 EvalSpec）：
+
+| 字段 | 默认 | 含义 |
+|---|---|---|
+| prompts | 8 条不同类型的 prompt | 正确性检查用 |
+| max_tokens | 32 | 每条参考输出的长度，也就是每条 prompt 比较多少个位置 |
+| logprob_tol | 0.1 | 参考 token 的 logprob 最大允许偏差 |
+| max_flips | 0 | top-1 翻转的最多个数；候选的 top-1 和参考 token 的 logprob 差在 logprob_tol 以内的算近似平局，不计 |
+| workloads | decode：64 条 × 输入 64 × 输出 128；prefill：64 条 × 输入 1024 × 输出 1 | 速度负载，可以换成和优化目标一致的负载 |
+| repeats / warmup | 5 / 1 | 每组负载重复次数 / 预热次数 |
+| min_effect | 0.02 | 速度变化至少要超过这个比例才算数 |
+
+参考输出固定在启动时的代码上。接受一个候选后，速度基线换成新的，但正确性参考不变，避免一次次接受小偏差、累积漂移。
+
+和事务相关的设置（Runtime 的 reload_options，默认值见 rsi.TRIAL_RELOAD）：不做后台编译（试验之间引擎空闲，总耗时比暂停时间重要）；试用期一直延续到下一次热更新，评估中新代码抛异常就回滚，不会让引擎挂掉。
+
+限制：
+
+- 只覆盖引擎进程和 worker 里的代码。前端进程（LLM 对象所在的进程）里的代码，例如输入预处理、输出处理，不会被热更新；改这些要重启。
+- 评估是在一个引擎上串行跑的，不能同时试多个候选。
+- 正确性检查只覆盖贪心解码下的这些 prompt；采样、结构化输出、多模态等路径要自己加 prompt 或负载。
+- torch.compile 模式下，同一份代码在同一进程里编译过一次后会被记住（按被追踪文件的代码指纹，最多 4 个版本，只用于单卡引擎），换回来时只需要重录图。但每个新版本仍要编译一次，单次试验 7 到 10 s（0.6B）。频繁改模型代码时建议用 eager 或 CUDA Graph（-O0）模式做试验，最后再在编译模式下确认。
+
+RSI 用不到的部分：自动模式（VLLM_HOTSWAP_AUTO）、DP 两阶段提交、通信轨迹预演和 finalize 看门狗（多卡）、supervisor 和版本库、后台编译、verify 的 dummy 输入检查。它们是给"一边服务一边改代码"准备的，默认都不打开或在单卡试验里不起作用，试验运行时不依赖它们。
+
+## 底层接口：hot_reload
 
 离线 LLM：
 
@@ -359,6 +448,27 @@ Qwen3-8B（H100 单卡）耗时：LLM() 构造（加载权重、分配 KV、录�
 
 全量回归 22 项（第三轮的 21 项加 watchdog_tp2）全部 all_ok。
 
+### 2026-12-12 RSI 试验运行时（H100 单卡，Qwen3-0.6B）
+
+tests/e2e_rsi.py {eager,graph,compile}、tests/e2e_rsi_http.py，全部通过。每次试验的总耗时（带速度测量的试验里，速度测量约占 1 到 3 s）：
+
+| 场景 | eager | CUDA Graph | torch.compile |
+|---|---|---|---|
+| 启动（含参考输出和基线速度） | 23 s + 4 s | 25 s + 1.5 s | 42 s + 1.3 s |
+| 改模型 forward，只查正确性 | 0.24 s | 2.0 s | 7.7 s；换回编译过的版本 4.5 s |
+| 改模型 forward，查正确性和速度 | 3.5 s | 2.9 s | 8.7 s |
+| 改调度器 | 0.7 s | 2.0 s | 6.2 s |
+| 新代码抛异常（回滚） | 0.8 s | 4.2 s | 12 s |
+| 新代码让进程退出（重启引擎） | 8.9–9.6 s | — | — |
+| 需要重启才能生效（改调度器 \_\_init\_\_） | 12.8 s | — | — |
+| 接受并冷启动核对 | 40 s | — | — |
+
+- 参考输出两次 teacher forcing 完全一致（max_abs 0）；eager 和 CUDA Graph 下数值不变的改动 max_abs 也是 0。torch.compile 下两次编译同一份代码可能选到不同内核（Inductor 会实测挑选），差异最大见过 0.048，在默认容差 0.1 以内。
+- 速度：decode 负载重复测量的差异在 0.6% 以内；在 schedule() 里每次 sleep 3 ms，decode 慢 30%，判为变慢；同时 prefill 快了约 4%（请求攒成更大的批次），所以整体判为 mixed。
+- 连续 30 次试验（CUDA Graph）：显存不变，每次耗时不增长。修复前改调度器的试验每次多 0.05 s：闭包扫描记住的旧代码对象只增不减。
+- 引擎进程退出时，vLLM 的同步客户端只标记 engine_dead，正在等待的 LLM.generate 和 call_utility 会一直卡住（上游问题）。插件里起一个线程，发现引擎死掉就往输出队列里放 EngineDeadError，并让等待中的 utility 调用失败。
+- 在同一个进程里重启引擎约 8.5 s（不用重新 import vllm），比从头启动的 23 s 快。
+
 ## 限制
 
 - 编译图里的代码改动走前台重编译（recompile，默认打开）：服务在重编译期间暂停，0.6B 单卡约 9 到 10 s（重启是 52.8 s）。只要文件被追踪进编译图就整份重编译，哪怕改的函数本身不在编译区。投机解码、多模态模型不支持，报 restart_required。重编译不使用 AOT 产物（vLLM 的 AOT 缓存路径不含源码哈希，加载时只按产物里记录的源码校验，原地热换过的代码会让它加载到错误的图：改回原代码时加载了改动版本的图，原因没有查清），改用 vLLM 按被追踪文件内容哈希的编译缓存；冷启动不受影响。
@@ -377,6 +487,7 @@ Qwen3-8B（H100 单卡）耗时：LLM() 构造（加载权重、分配 KV、录�
 - 冷验证要另起一个进程，每次几十秒；同一时间只跑一个，期间又有提交时结果不可信（见上文）。
 - Triton 内核改动必须重录图，这一点在 vLLM 里也验证过：graph 模式下改内核后故意不重录（把 _recapture 换成空函数，同时统计内核 launch 和图回放次数），每次 generate 有 1 次 eager prefill 的 launch 和 15 次图回放，结果第 1 个 token 是新内核算出的 0，之后 decode 的 token 全部来自旧内核。之前记录的"不重录也和冷启动一致"复现不出来，应该是那次强制不重录的方法没有生效。
 - 原生扩展在 prepare 阶段编译，编译期间引擎处于暂停状态。
+- 后台编译不知道新代码是否在本进程里编译过：换回编译过的版本时，旁路进程照样编译一遍，结果最后用不上（重用内存里的编译结果更快）。只浪费后台的时间，不影响暂停时长。
 - 试用期只能接住抛出 Python 异常的错误。数值错了但不报错的新代码试用期发现不了，要靠 verify、same_output 和冷验证。进程直接退出（os._exit、CUDA 非法访存、段错误）、只有部分 rank 失败导致的通信卡死，试用期都救不了，要靠 supervisor 重启；重启要 1 分钟左右（小模型），期间服务不可用。rehearse 和 probe_forward 只说明 dummy forward 没有抛异常，不说明数值正确。
 - KV cache 布局检测比较的是每层 KV cache 配置的 repr、page size 和对齐。直接改分配或访问 KV cache 的代码（例如 attention 后端里的索引方式）而不改配置，检测不到。
 - 自动模式每个请求多一次文件状态检查，约 1 ms，在 engine core 线程里执行。
@@ -409,7 +520,7 @@ git rebase upstream/main
 | CUDA Graph（不编译） | 调度器 | 30.8 s | 0.035 s | 约 880 倍 |
 | CUDA Graph（不编译） | 模型 forward（需要重录图） | 30.8 s | 1.82 s | 约 17 倍 |
 | torch.compile（默认） | 调度器（编译缓存命中） | 33.0 s | 0.033 s | 约 1000 倍 |
-| torch.compile（默认） | 模型 forward | 52.8 s（缓存失效，全量重新编译） | 不支持，拒绝耗时 0.02 s | — |
+| torch.compile（默认） | 模型 forward | 52.8 s（缓存失效，全量重新编译） | 当时不支持；现在原地重编译约 7–9 s，换回本进程编译过的版本约 4.4 s（2026-12-12 补测） | 约 6–12 倍 |
 
 重启时间的组成（中位数）：
 

@@ -1,0 +1,191 @@
+"""End-to-end trial runtime (rsi.py) on a live engine (1 GPU).
+
+usage: python e2e_rsi.py {eager,graph,compile} [model]
+
+Run against a copy of the vLLM sources (PYTHONPATH): trials write the files.
+Prints a JSON summary on the last line.
+"""
+
+import difflib
+import hashlib
+import json
+import os
+import signal
+import sys
+import time
+
+import vllm
+
+from vllm_hotswap.rsi import CandidateError, Runtime
+
+signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+
+MODE = sys.argv[1]
+MODEL = sys.argv[2] if len(sys.argv) > 2 else "Qwen/Qwen3-0.6B"
+ROOT = os.path.dirname(os.path.dirname(vllm.__file__))
+QWEN3 = "vllm/model_executor/models/qwen3.py"
+SCHED = "vllm/v1/core/sched/scheduler.py"
+FWD_OLD = "        return hidden_states\n\n    def compute_logits(\n"
+LOGITS_OLD = "        logits = self.logits_processor(self.lm_head, hidden_states)\n"
+SCHED_OLD = "    def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:\n"
+
+
+def text(rel):
+    return open(os.path.join(ROOT, rel)).read()
+
+
+def edit(rel, old, new):
+    src = text(rel)
+    assert src.count(old) == 1, (rel, old)
+    return src.replace(old, new)
+
+
+def diff(rel, new):
+    return "".join(difflib.unified_diff(
+        text(rel).splitlines(True), new.splitlines(True), f"a/{rel}", f"b/{rel}"))
+
+
+def digest():
+    return {p: hashlib.sha256(text(p).encode()).hexdigest() for p in (QWEN3, SCHED)}
+
+
+def main():
+    kw = dict(gpu_memory_utilization=0.4, max_model_len=4096)
+    if MODE == "eager":
+        kw["enforce_eager"] = True
+    elif MODE == "graph":
+        kw["compilation_config"] = {"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"}
+    before = digest()
+    journal = os.path.join(os.environ.get("TMPDIR", "/tmp"), f"rsi_{MODE}.jsonl")
+    if os.path.exists(journal):
+        os.remove(journal)
+    ev = {"repeats": 3, "workloads": [
+        {"name": "decode", "num_prompts": 32, "input_len": 64, "output_len": 64},
+        {"name": "prefill", "num_prompts": 32, "input_len": 1024, "output_len": 1}]}
+    rt = Runtime(MODEL, kw, ev, journal=journal)
+    checks, out = {}, {"mode": MODE, "status": rt.status()}
+    checks["reference_reproducible"] = rt.reference_noise["max_abs"] == 0.0
+    try:
+        # cost preview: a forward change in graph mode needs a recapture
+        prev = rt.preview({"files": {QWEN3: edit(
+            QWEN3, FWD_OLD, "        hidden_states = hidden_states * 1\n" + FWD_OLD)}})
+        out["preview"] = prev
+        checks["preview"] = prev["status"] == "dry_run" and prev["predicted_action"] == {
+            "eager": "python", "graph": "graphs", "compile": "compile"}[MODE]
+        checks["preview_restored"] = digest() == before
+
+        # 1. numerics-preserving change (as a diff): same
+        same = edit(QWEN3, FWD_OLD, "        hidden_states = hidden_states * 1\n" + FWD_OLD)
+        r1 = rt.trial({"diff": diff(QWEN3, same)}, label="noop-mul")
+        out["same"] = r1
+        # two compiles of the same code may pick different kernels (Inductor
+        # benchmarks them): exact only without torch.compile
+        exact = lambda r: r["correctness"]["max_abs"] == 0.0 or (  # noqa: E731
+            MODE == "compile" and r["correctness"]["pass"])
+        checks["same"] = r1["verdict"] == "same" and exact(r1)
+        checks["restored_after_trial"] = digest() == before
+
+        # 2. wrong numerics: incorrect (no perf run)
+        r2 = rt.trial({"files": {QWEN3: edit(
+            QWEN3, FWD_OLD, FWD_OLD.replace("return hidden_states",
+                                            "return hidden_states * 0.5"))}},
+                      label="halve")
+        out["incorrect"] = r2
+        checks["incorrect"] = r2["verdict"] == "incorrect" and "perf" not in r2
+
+        # 3. lazy revert: the next trial starts from the halved code and must
+        #    come back to exact reference numerics
+        r3 = rt.trial({"diff": diff(QWEN3, same)}, perf=False, label="after-halve")
+        checks["lazy_revert_exact"] = exact(r3) and r3["verdict"] == "unmeasured"
+        if MODE == "compile":  # back to the code of trial 1: compiled already
+            checks["compile_reused"] = r3["reload"].get("compile_reused", False)
+            out["reused_apply_s"] = r3["timings"]["apply_s"]
+
+        # 4. slower scheduler: worse
+        slow = edit(SCHED, SCHED_OLD, SCHED_OLD + "        import time; time.sleep(0.003)\n")
+        r4 = rt.trial({"files": {SCHED: slow}}, label="sleep")
+        out["slower"] = r4
+        # (sleeping in schedule() also batches prefills together: "mixed")
+        checks["slower"] = (r4["verdict"] in ("worse", "mixed") and r4["correctness"]["pass"]
+                            and r4["perf"]["decode"]["verdict"] == "slower")
+
+        # 5. a candidate that raises in the forward: crashed, engine survives
+        boom = edit(QWEN3, LOGITS_OLD, LOGITS_OLD + (
+            "        if hidden_states.shape[0] == 1: raise RuntimeError('boom')\n"))
+        r5 = rt.trial({"files": {QWEN3: boom}}, label="boom")
+        out["crashed"] = r5
+        checks["crashed"] = r5["verdict"] == "crashed" and rt.restarts == 0
+
+        # 6. numerics may change on purpose: not gated
+        r6 = rt.trial({"files": {QWEN3: edit(
+            QWEN3, FWD_OLD, FWD_OLD.replace("return hidden_states",
+                                            "return hidden_states * 0.8"))}},
+                      expect="any", perf=False, label="any")
+        checks["expect_any"] = r6["verdict"] == "unmeasured" and not r6["correctness"]["pass"]
+
+        # 7. not allowed / bad diff
+        for name, cand in (("deny", {"files": {"../etc/x.py": ""}}),
+                           ("bad_diff", {"diff": "--- a/vllm/x.py\n+++ b/vllm/x.py\n@@ junk"})):
+            try:
+                rt.trial(cand)
+                checks[name] = False
+            except CandidateError as e:
+                checks[name] = True
+                out[name] = str(e)
+
+        # 8. accept the numerics-preserving change right after measuring it
+        r8 = rt.trial({"diff": diff(QWEN3, same)}, label="to-accept")
+        t = time.perf_counter()
+        acc = rt.accept(r8["id"], cold=MODE == "eager")
+        out["accept"] = {**acc, "wall_s": round(time.perf_counter() - t, 3)}
+        checks["accept_noop"] = acc["status"] == "noop" and text(QWEN3) == same
+        if MODE == "eager":
+            checks["accept_cold"] = acc["cold"]["match"]
+        r9 = rt.trial({"files": {SCHED: slow}}, perf=False, label="after-accept")
+        checks["after_accept"] = r9["correctness"]["pass"] and text(QWEN3) == same
+        out["journal_lines"] = sum(1 for _ in open(journal))
+        checks["journal"] = out["journal_lines"] == 9
+        rs = [r1, r2, r3, r4, r5, r6, r8, r9]
+        if MODE == "eager":
+            # 9. the process dies: crashed, the engine restarts on the baseline
+            die = edit(QWEN3, LOGITS_OLD, LOGITS_OLD + (
+                "        if hidden_states.shape[0] == 1: import os; os._exit(3)\n"))
+            r10 = rt.trial({"files": {QWEN3: die}}, label="exit")
+            out["exit"] = r10
+            ok = rt.trial({"files": {SCHED: slow}}, perf=False, label="after-exit")
+            checks["process_exit"] = (r10["verdict"] == "crashed" and rt.restarts == 1
+                                      and ok["correctness"]["pass"])
+            # the process dies while the candidate serves the evaluation
+            die2 = edit(SCHED, SCHED_OLD, SCHED_OLD + (
+                "        if self.requests: import os; os._exit(3)\n"))
+            r12 = rt.trial({"files": {SCHED: die2}}, label="exit-eval")
+            out["exit_eval"] = r12
+            ok2 = rt.trial({"files": {SCHED: slow}}, perf=False, label="after-exit-eval")
+            checks["process_exit_eval"] = (r12["verdict"] == "crashed" and rt.restarts == 2
+                                           and ok2["correctness"]["pass"])
+            rs += [r12, ok2]
+            # 10. needs a restart (__init__ of a live non-model object)
+            init = edit(SCHED, "        self.vllm_config = vllm_config\n",
+                        "        self.vllm_config = vllm_config\n        self._x = 1\n")
+            r11 = rt.trial({"files": {SCHED: init}}, perf=False, label="init")
+            out["init"] = r11
+            checks["restart_required"] = (r11["reload"].get("action") == "restart"
+                                          and r11["correctness"]["pass"])
+            rs += [r10, ok, r11]
+        out["timings"] = {r["label"]: r["timings"] for r in rs}
+    finally:
+        rt.close()
+        # undo the accepted change
+        for rel in (QWEN3, SCHED):
+            src = text(rel)
+            if hashlib.sha256(src.encode()).hexdigest() != before[rel]:
+                open(os.path.join(ROOT, rel), "w").write(
+                    src.replace("        hidden_states = hidden_states * 1\n", ""))
+    checks["sources_back"] = digest() == before
+    out["checks"] = checks
+    out["all_ok"] = all(checks.values())
+    print(json.dumps(out, default=str))
+
+
+if __name__ == "__main__":
+    main()

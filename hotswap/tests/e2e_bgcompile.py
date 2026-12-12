@@ -87,7 +87,11 @@ def main():
 
     r, served = reload_while_serving(llm, probation_steps=0)
     summary("bg_revert", r, served)
-    checks["bg_revert"] = (r["status"] == "committed" and finalize_of(r).get("precompiled")
+    # back to the startup code: compiled already in this process (reused) or
+    # loaded from the background artifact
+    fin = finalize_of(r)
+    checks["bg_revert"] = (r["status"] == "committed"
+                           and (fin.get("precompiled") or fin.get("compile_reused"))
                            and gen(llm) == base)
 
     bad = MLP_OLD.replace("        return x\n",

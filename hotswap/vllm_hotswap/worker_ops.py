@@ -9,14 +9,16 @@ GPU-level dependency classes of a changed file:
 - captured: executed during the model forward while CUDA graphs exist. The
   graphs baked the old kernels and launch parameters in: reset and recapture.
 - traced: inlined by Dynamo into a compiled graph. The compiled artifact
-  embeds the old code; vLLM has no incremental recompile, so this is rejected
-  (restart, or run with -O0 / --enforce-eager while iterating on it).
+  embeds the old code: compile again (or reuse the compiled modules of that
+  exact code, kept from earlier in this process) and recapture.
 """
 
 from __future__ import annotations
 
+import collections
 import contextlib
 import gc
+import hashlib
 import os
 import sys
 import time
@@ -166,6 +168,7 @@ def prepare(worker: Any, txn_id: str, opts: dict) -> dict:
                     f"{sorted(traced)}, and cannot be recompiled in place "
                     f"({reason}): restart")
             t.extra["recompile"] = True
+            t.extra["compile_key_old"] = _compile_key(runner)
             out["recompile"] = sorted(traced)
         rebuild = False
         if out["init_changed"] and not t.opts.allow_init_change:
@@ -194,7 +197,9 @@ def prepare(worker: Any, txn_id: str, opts: dict) -> dict:
         t.extra["kernels"] = bool(out["kernels_changed"])
         t.extra["rebuild"] = rebuild
         out["rebuild"] = rebuild
-        if _touches_forward(t, runner):
+        out["touches_forward"] = touches = _touches_forward(t, runner)
+        out["graphs"] = t.extra["graphs"] and (touches or t.extra["kernels"])
+        if touches:
             # what the live code communicates over the rehearsal shapes, to
             # tell the new code's communication changes apart
             trace: dict[str, list[str]] = {}
@@ -578,6 +583,7 @@ def finalize(worker: Any, txn_id: str) -> dict:
         out = {"recaptured": bool(t.extra.get("recaptured")),
                "recompiled": bool(t.extra.get("recompile")),
                "precompiled": bool(t.extra.get("precompiled_loaded")),
+               "compile_reused": bool(t.extra.get("compile_reused")),
                "precompiled_rejected": t.extra.get("precompiled_rejected"),
                "rebuilt": "old_model" in t.extra,
                "mem_delta_bytes": torch.cuda.memory_allocated() - t.extra["mem_before"]}
@@ -809,7 +815,8 @@ def _recompile(worker: Any, t: _txn.Transaction) -> float:
         "modules": [(m, dict(m.__dict__)) for m in mods],
         "config": (cc, cc.cache_dir, cc.local_cache_dir),
     }
-    if _load_precompiled(runner, mods, t):
+    _remember_compiled(t.extra.get("compile_key_old"), t.extra["compiled_before"])
+    if _reuse_compiled(runner, mods, t) or _load_precompiled(runner, mods, t):
         tic_capture = time.perf_counter()
         unlock_workspace()
         runner._dummy_run(runner.max_num_tokens, is_profile=True)
@@ -836,6 +843,44 @@ def _recompile(worker: Any, t: _txn.Transaction) -> float:
         runner.capture_model()
     torch.accelerator.synchronize()
     return time.perf_counter() - tic
+
+
+#: Compiled modules of code versions compiled earlier in this process, by
+#: _compile_key: a reload back to one of them only captures the graphs.
+_COMPILED: collections.OrderedDict[str, dict] = collections.OrderedDict()
+_COMPILED_MAX = 4
+
+
+def _compile_key(runner: Any) -> str:
+    """Fingerprint of the code live in the files traced into the model."""
+    files = _compiled_traced_files(runner) or set()
+    names = [n for n, m in list(sys.modules.items())
+             if (f := getattr(m, "__file__", None)) and os.path.realpath(f) in files]
+    fp = sorted(_patcher.live_fingerprint(names).items())
+    return hashlib.sha256(repr(fp).encode()).hexdigest()[:16]
+
+
+def _remember_compiled(key: str | None, state: dict) -> None:
+    if key is None:
+        return
+    _COMPILED[key] = state
+    _COMPILED.move_to_end(key)
+    while len(_COMPILED) > _COMPILED_MAX:
+        _COMPILED.popitem(last=False)
+
+
+def _reuse_compiled(runner: Any, mods: list[Any], t: _txn.Transaction) -> bool:
+    # one GPU only: ranks reusing and ranks compiling would run different
+    # collectives
+    if runner.vllm_config.parallel_config.world_size > 1:
+        return False
+    key = _compile_key(runner)
+    state = _COMPILED.get(key)
+    if state is None or [m for m, _ in state["modules"]] != mods:
+        return False
+    _restore_compiled(state)
+    t.extra["compile_reused"] = key
+    return True
 
 
 def _load_precompiled(runner: Any, mods: list[Any], t: _txn.Transaction) -> bool:

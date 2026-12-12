@@ -158,6 +158,17 @@ def _action(report: dict) -> str:
     return "python"
 
 
+def _predict(prep: list[dict]) -> str:
+    """The action a reload would take, from the prepare results."""
+    if any(r.get("restart_required") for r in prep):
+        return "restart"
+    for key, action in (("rebuild", "rebuild"), ("recompile", "compile"),
+                        ("graphs", "graphs")):
+        if any(r.get(key) for r in prep):
+            return action
+    return "python"
+
+
 def _planned_restart(txn_id: str) -> bool:
     """Stop the server for the supervisor to start it again (the reply to this
     reload goes out first)."""
@@ -294,7 +305,7 @@ def run(core: Any, opts_dict: dict | None) -> dict:
         return done("noop")
     if opts.dry_run:
         abort()
-        return done("dry_run")
+        return done("dry_run", predicted_action=_predict(prep))
 
     files = {}
     for r in prep:
