@@ -53,7 +53,10 @@ Loop:
      reads "Qwen3Attention.forward > QKVParallelLinear | <frames>": the
      model module whose forward ran it, the submodule it called, then the
      vLLM frames. A frame's line number is where that function is defined,
-     not the calling line.
+     not the calling line. Under torch.compile the attribution runs the
+     model uncompiled (the compiled graph has no module structure), so ops
+     describe the model's operations; kernels Inductor generated (fused
+     triton_ kernels) have no launched_by.
    workers[i].ops: operations ranked by the GPU time of their kernels, with
      the vLLM lines they come from.
    wall_s vs gpu_busy_s: if wall_s is much larger, the GPU waits for the CPU.
@@ -66,10 +69,10 @@ Loop:
 4. preview (optional): what loading it costs. predicted_action python (fast),
    graphs (CUDA graph recapture), compile (torch.compile, slower), restart
    (tens of seconds). notes lists files whose change cannot reach the live
-   engine: configuration, argument defaults and environment variables are
-   read when the engine is built (the engine keeps what it started with),
-   and the frontend process (entrypoints, LLM, input/output processing) is
-   not reloaded. Change the code that uses a setting, not its default.
+   engine by a reload: configuration, argument defaults and environment
+   variables are read when the engine is built (pass restart=true, see
+   Configuration below), and the frontend process (entrypoints, LLM,
+   input/output processing) is not reloaded at all.
 5. trial. verdict:
    better     correct, faster on a workload and slower on none (confirmed on
               a freshly measured baseline)
@@ -77,7 +80,14 @@ Loop:
    worse      correct, slower
    mixed      correct, faster on one workload and slower on another
    incorrect  log-probabilities moved beyond tolerance: see correctness
-              (max_abs, flips, worst_at)
+              (max_abs, flips, worst_at, tolerance). The tolerance is
+              status.tolerance: noise_mult (3) times how much the baseline
+              itself varies between identical runs and, under
+              torch.compile, between two compilations of the same code
+              (status.reference_noise, recompile_max_abs), at least
+              logprob_tol (0.1). A different but equally accurate
+              rounding (a fused kernel, another reduction order) usually
+              stays inside it; a wrong computation is far outside.
    crashed    raised or killed the engine: see error and traceback
    timeout    never finished (a loop or deadlock): the engine was restarted
    rejected   could not be loaded: see reload.errors
@@ -106,6 +116,19 @@ Loop:
 7. sync before the next idea: the worktree goes back to the baseline commit
    (discarding uncommitted edits).
 
+Configuration: engine arguments (status.llm shows the baseline's) are
+candidates too. trial with llm={...} (LLM(...) keywords: max_num_seqs,
+max_num_batched_tokens, compilation_config, enable_chunked_prefill, ...)
+starts a new engine with them, alone or together with a code change; code
+read only at startup (vllm/config, arg_utils, envs) needs restart=true. A
+new engine with changed code compiles it afresh (no torch.compile cache).
+Such a trial costs an engine start (status.timings.startup_s) on top of the
+evaluation, and the next trial without them starts the baseline engine
+again, so batch configuration ideas together where you can. Accepting one
+makes its arguments the baseline's. The model, its weights and dtype, the
+quantization and the GPU memory share are fixed: changing them is not an
+optimization of this engine.
+
 Rules: only files in allow can change. Keep model outputs the same (expect
 defaults to "same"; use expect="any" only for a change meant to alter
 numerics, it cannot be better). Test one idea at a time. Between trials the
@@ -114,7 +137,13 @@ engine keeps running the last candidate; that is normal.
 
 _CAND = {"diff": {"type": "string", "description": "unified diff against the "
                   "baseline (paths relative to the source root); omit to use "
-                  "the worktree's changes"}}
+                  "the worktree's changes"},
+         "llm": {"type": "object", "description": "engine arguments to change "
+                 "(LLM(...) keywords, e.g. {\"max_num_seqs\": 512}); the candidate "
+                 "runs in a new engine started with them"},
+         "restart": {"type": "boolean", "description": "run the candidate in a "
+                     "new engine (for code read only at startup: vllm/config, "
+                     "arg_utils, envs)"}}
 TOOLS = [
     {"name": "status", "description": "Model, editable files, workloads, baseline "
      "speed, timeout and baseline commit.", "inputSchema": {"type": "object",
@@ -180,8 +209,9 @@ def baseline() -> tuple[str, list[str]]:
 
 
 def candidate(args: dict) -> dict:
+    extra = {k: args[k] for k in ("llm", "restart") if args.get(k)}
     if args.get("diff"):
-        return {"diff": args["diff"]}
+        return {"diff": args["diff"], **extra}
     base, tops = baseline()
     if subprocess.run(["git", "-C", WORKTREE, "merge-base", "--is-ancestor", base,
                        "HEAD"]).returncode:
@@ -190,15 +220,17 @@ def candidate(args: dict) -> dict:
     git("add", "-N", "--", *tops)  # new files show up in the diff
     diff = git("diff", "--no-color", "--no-ext-diff", base, "--", *tops)
     if not diff.strip():
+        if extra:  # engine arguments only
+            return extra
         raise ToolError("the worktree has no changes against the baseline")
-    return {"diff": diff}
+    return {"diff": diff, **extra}
 
 
 def call(name: str, args: dict) -> Any:
     if name == "status":
         return http("/status")
     if name == "profile":
-        body = candidate(args) if args.get("candidate") else {}
+        body = candidate(args) if args.get("candidate") or args.get("llm") else {}
         if args.get("workload"):
             body["workload"] = args["workload"]
         return http("/profile", body)

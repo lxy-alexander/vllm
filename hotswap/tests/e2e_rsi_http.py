@@ -68,6 +68,7 @@ def main():
         code, bad = call("/trial", {"files": {"vllm_hotswap/rsi.py": ""}})
         checks["denied"] = code == 400 and "not in allow" in bad["error"]
         code, acc = call("/accept", {"id": tr["id"]})
+        out["accept"] = acc
         checks["accept"] = code == 200 and acc["status"] == "accepted"
         checks["accepted_on_disk"] = open(os.path.join(ROOT, QWEN3)).read() == new
     finally:

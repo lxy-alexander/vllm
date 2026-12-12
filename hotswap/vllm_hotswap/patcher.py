@@ -256,29 +256,77 @@ def _noop_decorator_factory(*args, **kwargs):
     return deco
 
 
+#: Ops a staged module defined (they did not exist before): later versions
+#: of that module register their kernels again. Their libraries are kept
+#: alive here (an op lives as long as its Library object).
+_STAGED_OPS: set[str] = set()
+_STAGED_LIBS: list[Any] = []
+
+
+def _op_exists(qualname: str) -> bool:
+    import torch
+
+    ns, name = qualname.split("::", 1)
+    try:
+        return hasattr(getattr(torch.ops, ns), name.split(".")[0])
+    except Exception:
+        return False
+
+
 @staging_guard
 @contextlib.contextmanager
 def _guard_torch_library():
-    """Defining the same torch.library op twice raises. Staged definitions
-    are dropped: the live op keeps its registration, and its Python impl is a
-    module function that gets patched in place."""
+    """Defining the same torch.library op twice raises. An op that exists
+    keeps its registration (its Python impl is a module function that gets
+    patched in place); an op the staged module adds is registered, and
+    staged again its kernels are registered again."""
     try:
         import torch.library as tl
     except Exception:
         yield
         return
+    define0, impl0, fake0, custom_op0, register_fake0 = (
+        tl.Library.define, tl.Library.impl, tl.Library._register_fake, tl.custom_op,
+        tl.register_fake)
+
+    def qual(lib: Any, name: str) -> str:
+        name = name.split("(")[0].strip()
+        return name if "::" in name else f"{lib.ns}::{name.split('.')[0]}"
+
+    def define(self, schema, *a, **k):
+        if _op_exists(q := qual(self, schema)):
+            return schema.split("(")[0]
+        out = define0(self, schema, *a, **k)
+        _STAGED_OPS.add(q)
+        _STAGED_LIBS.append(self)
+        return out
+
+    def staged_only(real):
+        def register(self, op_name, *a, **k):
+            if isinstance(op_name, str) and qual(self, op_name) in _STAGED_OPS:
+                return real(self, op_name, *a, **k)
+        return register
+
+    def custom_op(name, fn=None, /, **k):
+        if isinstance(name, str) and not _op_exists(name):
+            _STAGED_OPS.add(name)
+            return custom_op0(name, fn, **k)
+        return _noop_decorator_factory(name, fn, **k)
+
+    def register_fake(op, fn=None, /, **k):
+        if isinstance(op, str) and op in _STAGED_OPS:
+            return register_fake0(op, fn, **k)
+        return _noop_decorator_factory(op, fn, **k)
+
     patches: list[tuple[Any, str, Any]] = [
-        (tl.Library, "define", lambda self, schema, *a, **k: schema.split("(")[0]),
-        (tl.Library, "impl", lambda self, *a, **k: None),
-        (tl.Library, "_register_fake", lambda self, *a, **k: None),
-        (tl, "custom_op", _noop_decorator_factory),
-        (tl, "register_fake", _noop_decorator_factory),
+        (tl.Library, "define", define),
+        (tl.Library, "impl", staged_only(impl0)),
+        (tl.Library, "_register_fake", staged_only(fake0)),
+        (tl, "custom_op", custom_op),
+        (tl, "register_fake", register_fake),
         (tl, "register_kernel", _noop_decorator_factory),
         (tl, "register_autograd", lambda *a, **k: None),
     ]
-    tu = sys.modules.get("vllm.utils.torch_utils")
-    if tu is not None and hasattr(tu, "direct_register_custom_op"):
-        patches.append((tu, "direct_register_custom_op", lambda *a, **k: None))
     saved = [(obj, name, getattr(obj, name)) for obj, name, _ in patches]
     for obj, name, value in patches:
         setattr(obj, name, value)

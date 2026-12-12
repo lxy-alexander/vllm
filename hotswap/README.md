@@ -94,7 +94,10 @@ expect="any" 表示这次改动本来就会改变数值（例如换采样算法�
 |---|---|---|
 | prompts | 8 条不同类型的 prompt | 正确性检查用 |
 | max_tokens | 32 | 每条参考输出的长度，也就是每条 prompt 比较多少个位置 |
-| logprob_tol | 0.1 | 参考 token 的 logprob 最大允许偏差 |
+| logprob_tol | 0.1 | 容差的下限。实际容差是 max(logprob_tol, noise_mult × 参考噪声)，写在 status 的 tolerance 里 |
+| noise_mult | 3 | 参考噪声的倍数 |
+| reference_runs | 4 | 启动时参考算几遍，两两比较取最大差作为参考噪声 |
+| recompile_noise | true | torch.compile 模式下，启动时不用缓存再编译一遍基线，和参考的差也算进参考噪声（每次重新编译都会有这份差别） |
 | max_flips | 0 | top-1 翻转的最多个数；候选的 top-1 和参考 token 的 logprob 差在 logprob_tol 以内的算近似平局，不计 |
 | workloads | decode：64 条 × 输入 64 × 输出 128；prefill：64 条 × 输入 1024 × 输出 1 | 速度负载，可以换成和优化目标一致的负载 |
 | repeats / warmup | 5 / 1 | 每组负载重复次数 / 预热次数 |
@@ -584,6 +587,23 @@ tests/e2e_mcp.py 的 11 项和单元测试也都通过。test_native 需要 ninj
   - agent 没有 shell，没法先离线验证内核是否逐位一致，每次数值实验都要占一次试验。
 
 验证（H100 单卡）：tests/e2e_rsi.py eager 和 graph 通过；分析检查现在要求位置里出现 Qwen3Attention.forward > 或 Qwen3MLP.forward > 加 Linear 子模块。
+
+### 2026-12-12 第四次试点（8B，默认 torch.compile，允许改配置）
+
+为这次试点加的功能：
+- 容差按参考噪声的倍数算：max(0.1, 3 × 参考噪声)，参考启动时算 4 遍。
+- 候选可以改引擎参数（trial 的 llm={...}），或者用 restart=true 让只在启动时读的代码生效。这类候选在新启动的引擎上评估。用过某个候选配置的引擎进程不会给别的候选或基线再用，下一次试验先重启回基线配置。接受后，它的引擎参数成为基线的参数。模型、dtype、量化、显存比例等不允许改（FIXED_ARGS）。
+- 基线用 vLLM 默认的编译模式（torch.compile + FULL_AND_PIECEWISE CUDA Graph）。
+
+结果：11 次试验（3 次改配置或重启），1195 s，没有 better，没有接受。等待占 84%：改配置的试验一次 50–200 s。53 轮，2.41 美元，还剩 17 分钟时停下。agent 主攻窄投影上中等 M 的 decode GEMM（手写 Triton GEMM、split-K、转置），也试了 cuBLASLt 和 max_num_batched_tokens=16384。
+
+暴露的问题（都已修复）：
+- 热更新会吞掉候选新注册的 torch.library 算子。暂存模块时，为了避免重复定义，所有注册都被跳过了，新算子在进程里根本不存在，编译时报 AttributeError（3 次试验 crashed）。现在只跳过已经存在的算子；新算子照常注册，并保持它的 Library 对象存活；同一个新算子再次暂存时重新注册实现。tests/test_patcher.py 和 tests/e2e_rsi.py（new_op，编译模式下在 Qwen3Attention.forward 里调用新算子）覆盖了这种情况。
+- 改了代码的候选重启时用到了编译缓存，agent 改的编译区代码没有生效（输出逐位相同，分析里也没有新内核），浪费了约 8 分钟。现在改了代码的候选重启时设置 VLLM_DISABLE_COMPILE_CACHE=1，从头编译，也不写缓存。
+- 在这张卡上，8B 每次重新编译后 logprob 都差 0.11725，没改代码也一样，超过 0.1，所以编译区的任何改动都过不了正确性。启动时的参考噪声为 0，因为比较的是同一份编译产物。现在编译模式下，启动时不用缓存再编译一遍基线并比较，结果计入参考噪声（recompile_max_abs）。实测 8B 为 0.11725，容差变成约 0.35；H100 上 0.6B 为 0。
+- 编译模式下分析看不出模块结构：内核都归到 Qwen3ForCausalLM.forward。现在归因那一遍对被编译的模块设置 do_not_compile，按未编译的模型跑；Inductor 生成的融合内核没有 launched_by。
+- 改配置的试验每次都先重测基线（重启一次就把基线标成过期），一次要多两次启动。现在只有引擎崩溃或超时重启后才重测。
+- 接受时的留出负载基线只在启动时测过，过了很久再接受一个空改动，也可能因为漂移被拒（H100 上测到 1.35%，测试偶尔失败）。现在留出负载基线超过 --refresh 时，接受前先重测。
 
 ## 限制
 

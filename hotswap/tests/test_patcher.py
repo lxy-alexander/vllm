@@ -321,6 +321,35 @@ def test_custom_op_register_staging(mod):
     del op_registry[name]
 
 
+def test_new_torch_library_op_is_registered(mod):
+    # a candidate that adds an op (vllm's direct_register_custom_op does
+    # define + impl): staging must register it, and a later version of it
+    # must replace its kernel; ops that already existed keep theirs
+    torch = pytest.importorskip("torch")
+    ns = f"hs_{uuid.uuid4().hex[:8]}"
+    src = """
+        import torch
+        from torch.library import Library
+        lib = Library("{ns}", "FRAGMENT")
+        def add_k(x: torch.Tensor) -> torch.Tensor:
+            return x + {k}
+        lib.define("add_k(Tensor x) -> Tensor")
+        lib.impl("add_k", add_k, "CPU")
+        def f(x):
+            return torch.ops.{ns}.add_k(x)
+    """
+    m, rewrite = mod("def f(x):\n    return x\n")
+    rewrite(src.format(ns=ns, k=1))
+    assert m.f(torch.zeros(1)).item() == 1
+    rewrite(src.format(ns=ns, k=7))
+    assert m.f(torch.zeros(1)).item() == 7
+    # an op defined at import: staging leaves its registration alone
+    ns2 = f"hs_{uuid.uuid4().hex[:8]}"
+    m2, rewrite2 = mod(src.format(ns=ns2, k=1))
+    rewrite2(src.format(ns=ns2, k=3))
+    assert m2.f(torch.zeros(1)).item() == 3
+
+
 def test_lru_cache_and_partial_are_patched(mod):
     m, rewrite = mod(
         "import functools\n@functools.lru_cache\ndef f(x):\n    return x + 1\n"

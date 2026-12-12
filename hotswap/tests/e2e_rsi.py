@@ -26,6 +26,7 @@ ROOT = os.path.dirname(os.path.dirname(vllm.__file__))
 QWEN3 = "vllm/model_executor/models/qwen3.py"
 SCHED = "vllm/v1/core/sched/scheduler.py"
 FWD_OLD = "        return hidden_states\n\n    def compute_logits(\n"
+QKV_OLD = "        qkv, _ = self.qkv_proj(hidden_states)\n"
 LOGITS_OLD = "        logits = self.logits_processor(self.lm_head, hidden_states)\n"
 SCHED_OLD = "    def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:\n"
 # with PP, an early stage returns IntermediateTensors: scale tensors only
@@ -162,7 +163,7 @@ def main():
         # (the holdout workloads: no change)
         checks["accept_noop"] = acc["status"] == "accepted" and text(QWEN3) == same
         if MODE == "eager":
-            checks["accept_cold"] = acc["cold"]["match"]
+            checks["accept_cold"] = acc.get("cold", {}).get("match", False)
         r9 = rt.trial({"files": {SCHED: slow}}, perf=False, label="after-accept")
         checks["after_accept"] = r9["correctness"]["pass"] and text(QWEN3) == same
         out["journal_lines"] = sum(1 for _ in open(journal))
@@ -284,6 +285,54 @@ def main():
         checks["leaked_state"] = (rl["verdict"] == "incorrect" and "leaked_state" in rl
                                   and rt.restarts == n + 1 and exact(rc))
         rs += [rf, rl, rc]
+        # 11b. a candidate that adds a torch.library op and calls it inside
+        #      the model (the compiled region in compile mode)
+        op = f"hs_ident_{os.getpid()}"
+        newop = edit(QWEN3, QKV_OLD, QKV_OLD + f"        qkv = torch.ops.vllm.{op}(qkv)\n") + (
+            "\nfrom vllm.utils.torch_utils import direct_register_custom_op\n\n\n"
+            "def _hs_ident(x: torch.Tensor) -> torch.Tensor:\n    return x.clone()\n\n\n"
+            "def _hs_ident_fake(x: torch.Tensor) -> torch.Tensor:\n"
+            "    return torch.empty_like(x)\n\n\n"
+            f"direct_register_custom_op({op!r}, _hs_ident, fake_impl=_hs_ident_fake)\n")
+        ro = rt.trial({"files": {QWEN3: newop}}, perf=False, label="new-op")
+        out["new_op"] = {k: ro.get(k) for k in ("verdict", "error", "reload")}
+        checks["new_op"] = ro["verdict"] == "unmeasured" and ro["correctness"]["pass"]
+        rs.append(ro)
+        # 12. the tolerance follows the reference's own noise
+        st = rt.status()
+        checks["tolerance"] = st["tolerance"] == round(max(
+            0.1, 3 * st["reference_noise"]["max_abs"]), 6) and rc["correctness"][
+                "tolerance"] == st["tolerance"]
+        # 13. engine arguments: the candidate runs in its own engine; the next
+        #     trial without them goes back to the baseline's
+        n = rt.restarts
+        ra = rt.trial({"llm": {"max_num_seqs": 48}}, label="llm")
+        out["llm"] = {k: ra.get(k) for k in ("verdict", "reload", "timings", "llm")}
+        rn = rt.trial({"files": {SCHED: slow}}, perf=False, label="after-llm")
+        checks["llm_trial"] = (ra["reload"].get("action") == "restart"
+                               and ra["correctness"]["pass"] and "perf" in ra
+                               and rn["correctness"]["pass"]
+                               and rt.restarts >= n + 2)
+        try:
+            rt.trial({"llm": {"dtype": "float32"}})
+            checks["llm_fixed"] = False
+        except CandidateError:
+            checks["llm_fixed"] = True
+        # accepted: its arguments are the baseline's (right after its trial:
+        # the same engine, no restart)
+        ra2 = rt.trial({"llm": {"max_num_seqs": 48}}, perf=False, label="llm-accept")
+        n = rt.restarts
+        acc_l = rt.accept(ra2["id"], force=True)
+        rn2 = rt.trial({"files": {SCHED: slow}}, perf=False, label="after-llm-accept")
+        checks["llm_accept"] = (acc_l["status"] == "accepted"
+                                and rt.status()["llm"].get("max_num_seqs") == 48
+                                and rt.restarts == n and rn2["correctness"]["pass"])
+        # restart=true for code read only at startup
+        rr = rt.trial({"files": {SCHED: text(SCHED) + "\n"}, "restart": True},
+                      perf=False, label="restart")
+        checks["restart_trial"] = (rr["reload"].get("action") == "restart"
+                                   and rr["correctness"]["pass"] and "notes" not in rr)
+        rs += [ra, rn, ra2, rn2, rr]
         out["timings"] = {r["label"]: r["timings"] for r in rs}
     finally:
         rt.close()

@@ -61,6 +61,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import traceback
 import uuid
 from typing import Any
 
@@ -107,8 +108,16 @@ class EvalSpec:
     prompts: list[str] = dataclasses.field(default_factory=lambda: list(DEFAULT_PROMPTS))
     #: Length of the reference completions (teacher-forced positions per prompt).
     max_tokens: int = 32
-    #: Largest |logprob(candidate) - logprob(reference)| of a reference token.
+    #: Largest |logprob(candidate) - logprob(reference)| of a reference token
+    #: (the floor: the tolerance is max(logprob_tol, noise_mult x the
+    #: reference's own run-to-run difference)).
     logprob_tol: float = 0.1
+    noise_mult: float = 3.0
+    #: Runs of the reference at startup to measure its run-to-run difference.
+    reference_runs: int = 4
+    #: Under torch.compile, also compile the baseline afresh at startup and
+    #: count its difference as noise: every recompile in a trial has it.
+    recompile_noise: bool = True
     #: Most positions where the candidate's top-1 token changed, near ties
     #: (top-1 within logprob_tol of the reference token) not counted.
     max_flips: int = 0
@@ -147,11 +156,19 @@ def notes_for(files) -> list[str]:
         if rel.startswith(STARTUP_ONLY):
             out.append(f"{rel}: read when the engine is built (configuration, "
                        "arguments, environment); the running engine keeps what it "
-                       "started with, so this change has no effect here")
+                       "started with: pass restart=true to run it in a new engine")
         elif rel.startswith(FRONTEND):
             out.append(f"{rel}: runs in the frontend process, which is not "
                        "reloaded; this change has no effect here")
     return out
+
+
+#: Engine arguments a candidate cannot change: they define what is served
+#: (model, numerics, memory share), not how fast.
+FIXED_ARGS = ("model", "tokenizer", "revision", "dtype", "quantization",
+              "kv_cache_dtype", "load_format", "gpu_memory_utilization",
+              "max_model_len", "seed", "tensor_parallel_size",
+              "pipeline_parallel_size", "data_parallel_size")
 
 
 class CandidateError(ValueError):
@@ -240,21 +257,39 @@ class Runtime:
         self.commit = commit
         self.head = self._git_head() if commit else None
         self._timer: threading.Timer | None = None
+        #: The candidate (trial id) whose engine arguments or startup-time
+        #: code the live process was started with; None: the baseline's.
+        self._proc: str | None = None
         t = time.perf_counter()
         self._start_engine()
         self.timings["startup_s"] = time.perf_counter() - t
         t = time.perf_counter()
         self._prepare_eval()
         self.reference = self._teacher_forced()
-        again = self._teacher_forced()
-        self.reference_noise = self._compare_logprobs(self.reference, again)
+        self.reference_noise = max(
+            (self._compare_logprobs(self.reference, self._teacher_forced())
+             for _ in range(max(1, self.spec.reference_runs - 1))),
+            key=lambda c: c["max_abs"])
+        if self.spec.recompile_noise and self._compiled():
+            self._restart("compiling the baseline afresh to measure "
+                          "compile-to-compile noise", fresh_compile=True)
+            self.restarts = 0
+            again = self._compare_logprobs(self.reference, self._teacher_forced())
+            self.reference_noise["recompile_max_abs"] = again["max_abs"]
+            if again["max_abs"] > self.reference_noise["max_abs"]:
+                self.reference_noise.update(again, recompile_max_abs=again["max_abs"])
+        #: A candidate's logprobs may move this much: what the baseline itself
+        #: varies by (batching, timing) times noise_mult, at least logprob_tol.
+        self.tolerance = round(max(self.spec.logprob_tol, self.spec.noise_mult
+                                   * self.reference_noise["max_abs"]), 6)
         self.timings["reference_s"] = time.perf_counter() - t
         if self.reference_noise["max_abs"] > 0:
             logger.warning(
                 "rsi: the reference does not reproduce itself (max logprob "
                 "difference %.3g between two identical runs): outputs depend on "
                 "batching or timing here, so the correctness gate can fail at "
-                "random; set VLLM_BATCH_INVARIANT=1", self.reference_noise["max_abs"])
+                "random; set VLLM_BATCH_INVARIANT=1 (tolerance now %.3g)",
+                self.reference_noise["max_abs"], self.tolerance)
         #: A trial re-measures the baseline first when it is older than this:
         #: GPU speed drifts by about the noise band within minutes.
         self.refresh_s = refresh_s
@@ -263,6 +298,7 @@ class Runtime:
         self.timings["baseline_perf_s"] = time.perf_counter() - t
         t = time.perf_counter()
         self.base_holdout = self.start_holdout = self._measure(self._holdout)
+        self._holdout_at = time.time()
         self.timings["holdout_s"] = time.perf_counter() - t
         #: A trial (or accept, profile) taking longer is killed: the engine
         #: restarts on the baseline. Default: generous against startup.
@@ -280,16 +316,19 @@ class Runtime:
 
     # ---------------------------------------------------------------- engine
 
-    def _start_engine(self) -> None:
+    def _start_engine(self, kwargs: dict | None = None) -> None:
         from vllm import LLM
 
         from .client import watch_engine_death
 
-        self.llm = LLM(self.model, **self.llm_kwargs)
+        self.llm = LLM(self.model, **(self.llm_kwargs if kwargs is None else kwargs))
         watch_engine_death(self.llm.llm_engine.engine_core)
 
-    def _restart(self, why: str) -> float:
-        """Recreate the engine on the code on disk."""
+    def _restart(self, why: str, kwargs: dict | None = None,
+                 owner: str | None = None, fresh_compile: bool = False) -> float:
+        """Recreate the engine on the code on disk (with the baseline's engine
+        arguments unless `kwargs`; `owner`: the candidate they belong to;
+        fresh_compile: neither load nor save torch.compile artifacts)."""
         logger.warning("rsi: restarting the engine: %s", why)
         self._disarm()  # the restart itself is not the candidate's time
         t = time.perf_counter()
@@ -301,10 +340,69 @@ class Runtime:
         import gc
 
         gc.collect()
-        self._start_engine()
+        self._proc = owner
+        saved = os.environ.get("VLLM_DISABLE_COMPILE_CACHE")
+        if fresh_compile:  # read by the engine process it starts
+            os.environ["VLLM_DISABLE_COMPILE_CACHE"] = "1"
+        try:
+            self._start_engine(kwargs)
+        finally:
+            if fresh_compile:
+                if saved is None:
+                    os.environ.pop("VLLM_DISABLE_COMPILE_CACHE", None)
+                else:
+                    os.environ["VLLM_DISABLE_COMPILE_CACHE"] = saved
         self.restarts += 1
-        self._base_at = 0.0  # a new process: measure the baseline again
         return time.perf_counter() - t
+
+    def _config(self, candidate: dict) -> tuple[dict, bool]:
+        """The engine arguments a candidate runs with, and whether it needs
+        its own engine process (new arguments, or restart=True for code
+        read only when the engine is built)."""
+        llm = candidate.get("llm") or {}
+        if not isinstance(llm, dict):
+            raise CandidateError("llm must be an object of LLM(...) arguments")
+        if fixed := sorted(set(llm) & set(FIXED_ARGS)):
+            raise CandidateError(f"these engine arguments are fixed: {fixed}")
+        return {**self.llm_kwargs, **llm}, bool(llm) or bool(candidate.get("restart"))
+
+    def _load(self, files: dict, kwargs: dict, restart: bool, owner: str) -> dict:
+        """Get the live engine onto the candidate on disk: a reload, or a new
+        process when the candidate needs one. A process started for one
+        candidate is never reused for another: its configuration would leak."""
+        if restart:
+            if self._proc == owner and self._alive():  # still this candidate's
+                return {"status": "noop", "action": "none"}
+            try:
+                # changed code compiles afresh: a cached artifact of the
+                # baseline must not stand in for it
+                self._restart("the candidate runs with its own configuration",
+                              kwargs, owner, fresh_compile=bool(files))
+                return {"status": "committed", "action": "restart"}
+            except Exception as e:  # it does not start: back to the baseline
+                tb = traceback.format_exc()
+                self._restore()
+                self._restart("the candidate's engine did not start")
+                return {"status": "rolled_back", "action": "restart",
+                        "errors": [f"{type(e).__name__}: {e}"[:2000]],
+                        "phases": {"start": [{"role": "engine start", "traceback": tb}]}}
+        if self._proc is not None:
+            self._restore()
+            self._restart("back to the baseline configuration")
+            self._put(files)
+        return self.reload()
+
+    def _compiled(self) -> bool:
+        cfg = getattr(self.llm.llm_engine, "vllm_config", None)
+        return bool(cfg and int(cfg.compilation_config.mode) != 0
+                    and not cfg.model_config.enforce_eager)
+
+    def _to_base(self) -> dict:
+        """The baseline on the live engine (the baseline is on disk)."""
+        if self._proc is None:
+            return self.reload()
+        self._restart("back to the baseline configuration")
+        return {"status": "committed", "action": "restart"}
 
     def _engine_procs(self) -> list:
         res = getattr(self.llm.llm_engine.engine_core, "resources", None)
@@ -410,9 +508,11 @@ class Runtime:
             files = {self._check_path(p): t for p, t in candidate["files"].items()}
         elif "diff" in candidate:
             files = self._apply_diff(candidate["diff"])
+        elif candidate.get("llm") or candidate.get("restart"):
+            files = {}
         else:
-            raise CandidateError("a candidate needs 'files' or 'diff'")
-        if not files:
+            raise CandidateError("a candidate needs 'files', 'diff' or 'llm'")
+        if not files and not candidate.get("llm") and not candidate.get("restart"):
             raise CandidateError("the candidate changes no file")
         return files
 
@@ -510,7 +610,7 @@ class Runtime:
                     worst = (d, {"prompt": pi, "token": ti})
                 # the reference token won or lost top-1, and not by a near tie
                 flips += ((rr == 1) != (rc == 1)
-                          and top - lc > self.spec.logprob_tol)
+                          and top - lc > getattr(self, "tolerance", self.spec.logprob_tol))
                 n += 1
         return {"max_abs": round(max(diffs), 6) if diffs else 0.0,
                 "mean_abs": round(sum(diffs) / len(diffs), 6) if diffs else 0.0,
@@ -518,7 +618,8 @@ class Runtime:
 
     def _correctness(self) -> dict:
         res = self._compare_logprobs(self.reference, self._teacher_forced())
-        res["pass"] = (res["max_abs"] <= self.spec.logprob_tol
+        res["tolerance"] = self.tolerance
+        res["pass"] = (res["max_abs"] <= self.tolerance
                        and res["flips"] <= self.spec.max_flips)
         return res
 
@@ -567,6 +668,9 @@ class Runtime:
                 self._restore()
             predicted = r.get("predicted_action") or (
                 "restart" if r.get("restart_required") else None)
+            if self._config(candidate)[1]:
+                predicted = "restart"
+
             out = {"status": r["status"], "predicted_action": predicted,
                    "modules": r.get("effective", r.get("modules", [])),
                    "errors": _errors(r), "warnings": r.get("warnings", [])}
@@ -591,13 +695,19 @@ class Runtime:
             t0 = time.perf_counter()
             timings = res["timings"] = {}
             files = self._files_of(candidate)
+            kwargs, restart = self._config(candidate)
             res["files"] = sorted(files)
-            if notes := notes_for(files):
+            if candidate.get("llm"):
+                res["llm"] = candidate["llm"]
+            if restart:
+                res["restart"] = True
+            elif notes := notes_for(files):
                 res["notes"] = notes
+            load = (files, kwargs, restart, tid)
             self._put(files)
             try:
                 with self._deadline() as fired:
-                    self._run_trial(res, timings, expect, perf, files)
+                    self._run_trial(res, timings, expect, perf, load)
                 if fired.is_set():
                     res["verdict"] = "timeout"
                     res["error"] = (f"no result after {self.timeout_s:.0f}s (a loop or "
@@ -613,7 +723,8 @@ class Runtime:
                     self._leak_check(res, timings)
                 timings["total_s"] = round(time.perf_counter() - t0, 3)
                 self._ended(res)
-            self.trials[tid] = {"files": files, "perf": res.get("perf_raw"),
+            self.trials[tid] = {"files": files, "kwargs": kwargs, "restart": restart,
+                                "perf": res.get("perf_raw"),
                                 "perf_summary": res.get("perf"), "label": label,
                                 "verdict": res["verdict"]}
             while len(self.trials) > 64:
@@ -625,10 +736,10 @@ class Runtime:
             return res
 
     def _run_trial(self, res: dict, timings: dict, expect: str, perf: bool,
-                   files: dict[str, str | None]) -> None:
+                   load: tuple) -> None:
         t = time.perf_counter()
         try:
-            r = self.reload()
+            r = self._load(*load)
         except Exception as e:  # the engine died while reloading
             r = {"status": "failed", "errors": [f"{type(e).__name__}: {e}"]}
         timings["apply_s"] = round(time.perf_counter() - t, 3)
@@ -671,7 +782,7 @@ class Runtime:
             gate = res["correctness"] if expect == "same" else None
             if perf and (gate is None or gate["pass"]):
                 if time.time() - self._base_at > self.refresh_s:
-                    self._refresh(files, timings)
+                    self._refresh(load, timings)
                 t = time.perf_counter()
                 raw = self._measure()
                 timings["perf_s"] = round(time.perf_counter() - t, 3)
@@ -681,7 +792,7 @@ class Runtime:
             if res["verdict"] == "better" and self.confirm:
                 t = time.perf_counter()
                 self._restore()
-                self.reload()
+                self._to_base()
                 self._set_base(self._measure())
                 timings["confirm_s"] = round(time.perf_counter() - t, 3)
                 res["perf"] = compare_perf(self.base_perf, raw, self.spec.min_effect)
@@ -697,15 +808,15 @@ class Runtime:
             else:  # probation rolled the candidate back: the step's traceback
                 self._details(res, r, probation=True)
 
-    def _refresh(self, files: dict[str, str | None], timings: dict) -> None:
+    def _refresh(self, load: tuple, timings: dict) -> None:
         """Measure the stale baseline again, then load the candidate back
         (only for a candidate that passed the correctness gate)."""
         t = time.perf_counter()
         self._restore()
-        self.reload()
+        self._to_base()
         self._set_base(self._measure())
-        self._put(files)
-        if (r := self.reload()).get("status") not in ("committed", "noop"):
+        self._put(load[0])
+        if (r := self._load(*load)).get("status") not in ("committed", "noop"):
             raise RuntimeError(f"reloading the candidate after the baseline: {_errors(r)}")
         timings["rebaseline_s"] = round(time.perf_counter() - t, 3)
 
@@ -715,6 +826,8 @@ class Runtime:
         state the candidate changed at run time (a global library setting,
         an attribute on a live object); when the baseline no longer matches
         the reference, the engine restarts so later trials start clean."""
+        if self._proc is not None:  # its own process: the next one is new
+            return
         t = time.perf_counter()
         try:
             clean = (self._alive()
@@ -767,6 +880,7 @@ class Runtime:
 
     def _restart_baseline(self) -> float:
         self._restore()
+        self._base_at = 0.0  # the engine died: measure the baseline again
         return self._restart("the candidate crashed the engine")
 
     def accept(self, trial_id: str, cold: bool = False, force: bool = False) -> dict:
@@ -788,6 +902,7 @@ class Runtime:
                 raise CandidateError(f"unknown trial {trial_id}")
             if tr["verdict"] in ("crashed", "rejected", "timeout"):
                 raise CandidateError(f"trial {trial_id} was {tr['verdict']}")
+            tr["id"] = trial_id
             out: dict[str, Any] = {"id": trial_id, "event": "accept", "time": _now(),
                                    **self._started()}
             self._put(tr["files"])
@@ -815,8 +930,16 @@ class Runtime:
             return out
 
     def _accept(self, tr: dict, out: dict, force: bool) -> None:
+        if self._holdout and time.time() - self._holdout_at > self.refresh_s:
+            # drift alone must not refuse an accept: a stale baseline first
+            t = time.perf_counter()
+            self._restore()
+            self._to_base()
+            self.base_holdout, self._holdout_at = self._measure(self._holdout), time.time()
+            self._put(tr["files"])
+            out["holdout_refresh_s"] = round(time.perf_counter() - t, 3)
         t = time.perf_counter()
-        r = self.reload()
+        r = self._load(tr["files"], tr["kwargs"], tr["restart"], tr["id"])
         out["apply_s"] = round(time.perf_counter() - t, 3)
         if r.get("status") not in ("committed", "noop"):
             out.update(status="failed", errors=_errors(r))
@@ -832,9 +955,12 @@ class Runtime:
             if verdict(None, out["holdout"]) == "worse" and not force:
                 out["status"] = "rejected_holdout"
                 return
-            self.base_holdout = raw
+            self.base_holdout, self._holdout_at = raw, time.time()
         for rel in tr["files"]:  # the candidate on disk is the baseline now
             self.baseline.pop(rel, None)
+        if tr["restart"]:  # its process and arguments are the baseline's now
+            self.llm_kwargs, self._proc = tr["kwargs"], None
+            out["llm"] = self.llm_kwargs
         # measured on exactly this code
         self._set_base(tr.get("perf") or self._measure())
         out["status"] = "accepted"
@@ -858,13 +984,17 @@ class Runtime:
 
     def _git_commit(self, trial_id: str, tr: dict) -> str:
         paths = sorted(tr["files"])
-        self._git("add", "-A", "--", *paths)
-        if self._git("status", "--porcelain", "--", *paths):
-            perf = (tr.get("perf_summary") or {}).get("_overall", {})
-            self._git("commit", "-q", "-m",
-                      f"rsi: accept {tr.get('label') or trial_id}\n\ntrial {trial_id}, "
-                      f"verdict {tr['verdict']}, time ratio {perf.get('time_ratio')}",
-                      "--", *paths)
+        perf = (tr.get("perf_summary") or {}).get("_overall", {})
+        msg = (f"rsi: accept {tr.get('label') or trial_id}\n\ntrial {trial_id}, "
+               f"verdict {tr['verdict']}, time ratio {perf.get('time_ratio')}")
+        if tr["restart"]:  # engine arguments are not files: record them here
+            msg += f"\nengine arguments: {json.dumps(tr['kwargs'], sort_keys=True)}"
+        if paths:
+            self._git("add", "-A", "--", *paths)
+        if paths and self._git("status", "--porcelain", "--", *paths):
+            self._git("commit", "-q", "-m", msg, "--", *paths)
+        elif tr["restart"]:
+            self._git("commit", "-q", "--allow-empty", "-m", msg)
         self.head = self._git("rev-parse", "HEAD")
         return self.head
 
@@ -901,12 +1031,14 @@ class Runtime:
                 raise CandidateError(f"unknown workload {name!r}: {names}")
             w, reqs = self._workloads[names.index(name)]
             files = self._files_of(candidate) if candidate else {}
+            kwargs, restart = self._config(candidate or {})
             self._put(files)
-            out: dict[str, Any] = {"workload": name, "code": "candidate" if files
+            out: dict[str, Any] = {"workload": name, "code": "candidate" if candidate
                                    else "baseline", **self._started()}
             try:
                 with self._deadline() as fired:
-                    r = self.reload()
+                    r = (self._load(files, kwargs, restart, f"profile-{uuid.uuid4().hex[:6]}") if candidate
+                         else self._to_base())
                     if r.get("status") not in ("committed", "noop"):
                         out.update(error="the code did not load", errors=_errors(r))
                         self._details(out, r)
@@ -959,10 +1091,11 @@ class Runtime:
         the baseline code first."""
         with self.lock:
             self._restore()
-            r = self.reload()
+            r = self._to_base()
             self._set_base(self._measure())
             if self._holdout:
                 self.base_holdout = self._measure(self._holdout)
+                self._holdout_at = time.time()
             return {"reload": r.get("status"),
                     "perf": {k: {"median_s": round(v["median_s"], 5),
                                  "noise": round(v["noise"], 4)}
@@ -973,6 +1106,7 @@ class Runtime:
                 "deny": self.deny, "restarts": self.restarts, "commit": self.head,
                 **self._clock(),
                 "timeout_s": round(self.timeout_s, 1),
+                "tolerance": self.tolerance, "llm": self.llm_kwargs,
                 "baseline_age_s": round(time.time() - self._base_at),
                 "workloads": [w["name"] for w, _ in self._workloads],
                 "timings": {k: round(v, 3) for k, v in self.timings.items()},

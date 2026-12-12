@@ -89,12 +89,24 @@ def _graph_managers(worker: Any) -> list:
     return [m] if m is not None and hasattr(m, "_graphs_captured") else []
 
 
+def _compiled_modules(worker: Any) -> list:
+    """Modules vLLM's torch.compile decorator wraps (do_not_compile set on
+    them makes the call run the plain forward)."""
+    model = getattr(getattr(worker, "model_runner", None), "model", None)
+    mods = model.modules() if hasattr(model, "modules") else []
+    return [m for m in mods if "do_not_compile" in m.__dict__]
+
+
 def attrib_start(worker: Any) -> dict:
     import torch
 
     _STATE["graphs"] = [(m, m._graphs_captured) for m in _graph_managers(worker)]
     for m, _ in _STATE["graphs"]:
         m._graphs_captured = False  # dispatch falls back to eager
+    # the compiled graph has no module structure: run the plain forward
+    _STATE["compiled"] = [(m, m.do_not_compile) for m in _compiled_modules(worker)]
+    for m, _ in _STATE["compiled"]:
+        m.do_not_compile = True
     from torch.profiler import _ExperimentalConfig
 
     # (without verbose the Python stacks of operations stay empty)
@@ -150,6 +162,8 @@ def attrib_stop(worker: Any, rows: int) -> dict:
     finally:
         for m, captured in _STATE.pop("graphs", []):
             m._graphs_captured = captured
+        for m, flag in _STATE.pop("compiled", []):
+            m.do_not_compile = flag
     ops: dict[tuple, dict] = {}
     by_kernel: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
     total = 0.0
