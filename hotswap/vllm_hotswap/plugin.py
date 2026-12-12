@@ -23,17 +23,33 @@ TRACED_FILES: set[str] = set()
 
 
 def _install_engine(mod) -> None:
-    from . import auto
-    from .engine import hot_reload
+    from . import auto, engine
+    from .engine import hot_reload, hot_reload_decide, hotswap_scan, hotswap_state
 
     mod.EngineCore.hot_reload = hot_reload
+    mod.EngineCore.hot_reload_decide = hot_reload_decide
+    mod.EngineCore.hotswap_state = hotswap_state
+    mod.EngineCore.hotswap_scan = hotswap_scan
+    # the engine-core busy loop (EngineCoreProc; the DP subclass calls super())
+    handle = mod.EngineCoreProc._handle_client_request
+    if not getattr(handle, "_hotswap", False):
+
+        @functools.wraps(handle)
+        def handle_client_request(self, *args, **kwargs):
+            if engine._HELD or engine._ON_ENGINE:
+                engine.run_pending(self)
+            return handle(self, *args, **kwargs)
+
+        handle_client_request._hotswap = True
+        mod.EngineCoreProc._handle_client_request = handle_client_request
     add_request = mod.EngineCore.add_request
     if auto.enabled() and not getattr(add_request, "_hotswap", False):
 
         @functools.wraps(add_request)
-        def wrapped(self, *args, **kwargs):
-            auto.maybe_reload(self)
-            return add_request(self, *args, **kwargs)
+        def wrapped(self, request, *args, **kwargs):
+            auto.add_request(
+                self, request, lambda: add_request(self, request, *args, **kwargs)
+            )
 
         wrapped._hotswap = True
         mod.EngineCore.add_request = wrapped
@@ -83,6 +99,11 @@ class _PostImportFinder(importlib.abc.MetaPathFinder):
 
 
 def register() -> None:
+    from . import versions
+    from .patcher import record_import_names
+
+    versions.install()
+    record_import_names(("vllm",))
     pending = False
     for name, hook in _HOOKS.items():
         if name in sys.modules:

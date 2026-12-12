@@ -3,13 +3,16 @@ keeps references the way vLLM does, rewrites the file, and patches."""
 
 import functools
 import importlib
+import os
 import sys
 import textwrap
 import uuid
 
 import pytest
 
-from vllm_hotswap.patcher import Patcher, PatchError, stage_module
+from vllm_hotswap.patcher import Patcher, PatchError, record_import_names, stage_module
+
+record_import_names(("hsmod_",))  # as the plugin does for "vllm"
 
 
 @pytest.fixture
@@ -26,6 +29,8 @@ def mod(tmp_path, monkeypatch):
 
         def rewrite(new_src: str):
             path.write_text(textwrap.dedent(new_src))
+            st = path.stat()  # a later edit: the import-time bytecode is older
+            os.utime(path, (st.st_atime, st.st_mtime + 5))
             p = Patcher()
             report = p.patch_module(m, stage_module(name))
             return p, report
@@ -215,6 +220,14 @@ def test_state_is_kept_constants_rebound(mod):
     assert "CACHE" in report.kept_state and "LIMIT" in report.rebound
 
 
+def test_edited_table_is_reported_stale(mod):
+    m, rewrite = mod("CACHE = {}\nTABLE = {'a': 1}\nREG = {}\n")
+    m.CACHE["x"] = 1
+    _, report = rewrite("CACHE = {}\nTABLE = {'a': 2}\nREG = {}\n")
+    assert m.TABLE == {"a": 1}  # kept, but reported
+    assert report.stale_state == ["TABLE"]
+
+
 def test_init_change_is_reported(mod):
     m, rewrite = mod(
         "class M:\n    def __init__(self):\n        self.a = 1\n"
@@ -306,3 +319,216 @@ def test_custom_op_register_staging(mod):
     rewrite(src.format(k=7))
     assert op_registry[name] is cls and cls.forward_native(None, 1) == 8
     del op_registry[name]
+
+
+def test_lru_cache_and_partial_are_patched(mod):
+    m, rewrite = mod(
+        "import functools\n@functools.lru_cache\ndef f(x):\n    return x + 1\n"
+        "def g(x, y):\n    return x + y\nh = functools.partial(g, y=1)\n"
+    )
+    held_f, held_h = m.f, m.h
+    assert (held_f(0), held_h(0)) == (1, 1)
+    p, report = rewrite(
+        "import functools\n@functools.lru_cache\ndef f(x):\n    return x + 100\n"
+        "def g(x, y):\n    return x + y\nh = functools.partial(g, y=100)\n"
+    )
+    assert (held_f(0), held_h(0)) == (100, 100)  # cache cleared, identity kept
+    assert "f" in report.changed and "h" in report.changed
+    p.rollback()
+    held_f.cache_clear()
+    assert (held_f(0), held_h(0)) == (1, 1)
+
+
+def test_live_fingerprint_tracks_running_code(mod):
+    """The rollback check compares this before prepare and after abort."""
+    from vllm_hotswap.patcher import live_fingerprint
+
+    src = "class A:\n    def f(self):\n        return {v}\n\ndef g():\n    return {v}\n"
+    m, rewrite = mod(src.format(v=1))
+    before = live_fingerprint([m.__name__])
+    p, _ = rewrite(src.format(v=2))
+    now = live_fingerprint([m.__name__])
+    assert {k for k in now if now[k] != before[k]} == {f"{m.__name__}.A", f"{m.__name__}.g"}
+    p.rollback()
+    assert live_fingerprint([m.__name__]) == before
+
+
+def test_deleted_names_are_removed_and_restored(mod):
+    m, rewrite = mod(
+        """
+        import os
+        from os.path import join
+        TABLE = {"a": 1}
+        LIMIT = 3
+        def helper():
+            return 1
+        def kept():
+            return 2
+        class A:
+            def stay(self):
+                return 1
+            def gone(self):
+                return 2
+            @property
+            def prop(self):
+                return 3
+            @staticmethod
+            def st():
+                return 4
+        """
+    )
+    copied, gone, join = m.helper, m.A.gone, m.join
+    p, report = rewrite(
+        """
+        def kept():
+            return 2
+        class A:
+            def stay(self):
+                return 1
+        """
+    )
+    name = m.__name__
+    assert sorted(report.removed) == sorted([
+        f"{name}.A.gone", f"{name}.A.prop", f"{name}.A.st", f"{name}.LIMIT",
+        f"{name}.TABLE", f"{name}.helper", f"{name}.join", f"{name}.os"])
+    for attr in ("helper", "TABLE", "LIMIT", "os", "join"):
+        assert not hasattr(m, attr)
+    assert not hasattr(m.A, "gone") and not hasattr(m.A, "prop")
+    with pytest.raises(RuntimeError, match="deleted from the source"):
+        copied()  # a stale reference fails loudly
+    assert join("a", "b") == "a/b"  # an imported function is left alone
+    p.rollback()
+    assert m.helper is copied and copied() == 1 and m.A.gone is gone
+    assert m.A().prop == 3 and m.TABLE == {"a": 1} and m.LIMIT == 3
+
+
+def test_name_still_mentioned_is_kept(mod):
+    """A global that the module's own code assigns later is not deleted."""
+    m, rewrite = mod("_CACHE = None\ndef get():\n    global _CACHE\n    _CACHE = 1\n    return _CACHE\n")
+    m.get()
+    _, report = rewrite("def get():\n    global _CACHE\n    _CACHE = 2\n    return _CACHE\n")
+    assert report.removed == [] and m._CACHE == 1
+
+
+def test_package_keeps_imported_submodules(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(tmp_path))
+    pkg = f"hspkg_{uuid.uuid4().hex[:8]}"
+    (tmp_path / pkg).mkdir()
+    (tmp_path / pkg / "__init__.py").write_text("X = 1\n")
+    (tmp_path / pkg / "sub.py").write_text("Y = 2\n")
+    importlib.invalidate_caches()
+    m = importlib.import_module(pkg)
+    importlib.import_module(f"{pkg}.sub")
+    (tmp_path / pkg / "__init__.py").write_text("X = 3\n")
+    try:
+        _, report = Patcher().patch_module(m, stage_module(pkg)), None
+        assert m.sub.Y == 2 and m.X == 3
+    finally:
+        sys.modules.pop(f"{pkg}.sub", None)
+        sys.modules.pop(pkg, None)
+
+
+def test_runtime_closures_get_the_new_code(mod):
+    """A factory's inner function, created before the edit and stored on an
+    object (like `self._fn = make_fn()`), runs the new code afterwards."""
+    m, rewrite = mod(
+        """
+        def make(k):
+            def inner(x):
+                return x + k
+            return inner
+        def make_other():
+            def other():
+                return 1
+            return other
+        class Holder:
+            def __init__(self):
+                self.fn = make(1)
+                self.lam = (lambda: 10)
+        """
+    )
+    h, other = m.Holder(), m.make_other()
+    assert h.fn(1) == 2
+    p, report = rewrite(
+        """
+        def make(k):
+            def inner(x):
+                return x * 100 + k
+            return inner
+        def make_other():
+            def other(y=0):
+                return 2
+            return other
+        class Holder:
+            def __init__(self):
+                self.fn = make(1)
+                self.lam = (lambda: 20)
+        """
+    )
+    assert h.fn(1) == 101 and h.lam() == 20
+    assert sorted(set(report.closures_patched)) == [
+        "Holder.__init__.<locals>.<lambda>", "make.<locals>.inner"]
+    # a new parameter: its default was never made for the old function object
+    assert report.stale_closures == ["make_other.<locals>.other"] and other() == 1
+    p.rollback()
+    assert h.fn(1) == 2 and h.lam() == 10
+
+
+def test_closure_with_new_captures_is_reported(mod):
+    m, rewrite = mod("def make(k):\n    def inner():\n        return 1\n    return inner\n")
+    f = m.make(1)
+    _, report = rewrite("def make(k):\n    def inner():\n        return k\n    return inner\n")
+    assert report.stale_closures == ["make.<locals>.inner"] and f() == 1
+
+
+def test_refresh_state_takes_the_new_value(tmp_path, monkeypatch, mod):
+    m, _ = mod("_CACHE = {'old': 1}\nclass A:\n    registry = []\n")
+    m._CACHE["filled"] = 2  # runtime state
+    m.A.registry.append("x")
+    path = sys.modules[m.__name__].__file__
+    with open(path, "w") as f:
+        f.write("_CACHE = {'new': 1}\nclass A:\n    registry = ['init']\n")
+    p = Patcher(refresh_state=[f"{m.__name__}._CACHE", f"{m.__name__}.A.*"])
+    report = p.patch_module(m, stage_module(m.__name__))
+    assert m._CACHE == {"new": 1} and m.A.registry == ["init"]
+    assert sorted(report.refreshed) == ["A.registry", "_CACHE"]
+    p.rollback()
+    assert m._CACHE == {"old": 1, "filled": 2} and m.A.registry == ["x"]
+
+
+def test_comm_change_reports_collectives(mod):
+    m, rewrite = mod(
+        """
+        def all_reduce(x):
+            return x
+
+        def get_rank():
+            return 0
+
+        def fwd(x):
+            return all_reduce(x)
+
+        def other(x):
+            return x
+        """)
+    p, report = rewrite(
+        """
+        def all_reduce(x):
+            return x
+
+        def get_rank():
+            return 0
+
+        def fwd(x):
+            if get_rank() == 1:
+                x = all_reduce(x)
+            return x
+
+        def other(x):
+            g = lambda y: y.all_gather(y)
+            return x
+        """)
+    assert any("fwd: collectives" in c and "rank-dependent names (get_rank)" in c
+               for c in report.comm), report.comm
+    assert "other: collectives changed (+all_gather)" in report.comm, report.comm
+    p.rollback()

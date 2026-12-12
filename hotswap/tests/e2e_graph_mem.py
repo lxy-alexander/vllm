@@ -6,6 +6,12 @@ from vllm import LLM
 from vllm_hotswap import hot_reload
 
 QWEN3 = os.path.join(os.path.dirname(vllm.__file__), "model_executor/models/qwen3.py")
+import sys  # noqa: E402
+import signal as _signal  # noqa: E402
+
+# a timeout or kill runs the finally blocks that restore edited sources
+_signal.signal(_signal.SIGTERM, lambda *_: sys.exit(143))
+
 OLD = "        )\n        return hidden_states\n\n    def compute_logits(\n"
 
 

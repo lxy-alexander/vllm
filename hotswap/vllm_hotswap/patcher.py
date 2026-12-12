@@ -18,11 +18,15 @@ exactly.
 from __future__ import annotations
 
 import builtins
+import collections
 import contextlib
 import dataclasses
 import enum
+import fnmatch
 import functools
 import hashlib
+import os
+import re
 import sys
 import types
 from collections.abc import Callable, Iterator
@@ -59,12 +63,25 @@ class PatchError(Exception):
     """The change cannot be applied in place (e.g. an Enum lost a member)."""
 
 
+class RestartRequired(PatchError):
+    """The change is valid but only a restart can apply it (the KV cache
+    layout changed, live objects were built by a changed __init__)."""
+
+
 def is_simple(value: Any) -> bool:
     if isinstance(value, SIMPLE_TYPES):
         return True
     if isinstance(value, tuple | frozenset):
         return all(is_simple(v) for v in value)
     return False
+
+
+def is_plain_data(value: Any) -> bool:
+    if isinstance(value, dict):
+        return all(is_plain_data(k) and is_plain_data(v) for k, v in value.items())
+    if isinstance(value, list | set | tuple | frozenset):
+        return all(is_plain_data(v) for v in value)
+    return is_simple(value)
 
 
 def code_fingerprint(code: types.CodeType) -> tuple:
@@ -87,6 +104,107 @@ def code_fingerprint(code: types.CodeType) -> tuple:
         code.co_flags,
         getattr(code, "co_exceptiontable", b""),
     )
+
+
+_COLLECTIVE_PARTS = ("all_reduce", "all_gather", "reduce_scatter", "broadcast",
+                     "all_to_all", "all2all", "barrier", "tensor_dict")
+_COLLECTIVE_NAMES = {"send", "recv", "isend", "irecv", "gather", "scatter",
+                     "dispatch", "combine", "allreduce", "allgather"}
+_RANK_PARTS = ("rank", "is_first_", "is_last_", "is_driver")
+
+
+def _names(code: types.CodeType) -> list[str]:
+    out = list(code.co_names)
+    for c in code.co_consts:
+        if isinstance(c, types.CodeType):
+            out += _names(c)
+    return out
+
+
+def collective_refs(code: types.CodeType) -> collections.Counter:
+    """Names a code object (and its nested code) uses that look like a
+    collective: a static over-approximation of the communication it does."""
+    return collections.Counter(
+        n for n in _names(code)
+        if n in _COLLECTIVE_NAMES or any(p in n for p in _COLLECTIVE_PARTS))
+
+
+def comm_change(qual: str, old: types.CodeType, new: types.CodeType) -> list[str]:
+    """How an edit changes a function's communication, statically: collective
+    names added or removed, and collectives next to rank-dependent names (a
+    branch on the rank may make the ranks issue different collectives)."""
+    a, b = collective_refs(old), collective_refs(new)
+    out = []
+    if a != b:
+        diff = [f"+{n}" for n in sorted(b - a)] + [f"-{n}" for n in sorted(a - b)]
+        out.append(f"{qual}: collectives changed ({' '.join(diff)})")
+    if b:
+        ranks = sorted({n for n in _names(new) if any(p in n for p in _RANK_PARTS)})
+        if ranks:
+            out.append(f"{qual}: collectives ({', '.join(sorted(b))}) next to "
+                       f"rank-dependent names ({', '.join(ranks)})")
+    return out
+
+
+def _code_digest(code: types.CodeType) -> bytes:
+    """Content hash of a code object. Not marshal.dumps: its output depends on
+    reference counts, so the same code object hashes differently over time."""
+    h = hashlib.sha256(code.co_code)
+    h.update(repr((code.co_qualname, code.co_names, code.co_varnames,
+                   code.co_freevars, code.co_cellvars, code.co_firstlineno,
+                   code.co_linetable)).encode())
+    for c in code.co_consts:
+        h.update(_code_digest(c) if isinstance(c, types.CodeType) else repr(c).encode())
+    return h.digest()
+
+
+#: Module globals that are not the module's code: ours, and what torch.compile
+#: (Dynamo) installs in the globals of the code it compiles.
+_NOT_CODE = ("__hotswap_", "__builtins_dict___", "__compiled_fn", "__resume_at",
+             "__import_")
+
+
+def live_fingerprint(modules: Iterator[str]) -> dict[str, str]:
+    """Per top-level name, a hash of the code objects (and Triton kernel
+    sources) its functions and classes run right now: what a rollback must
+    restore."""
+    out: dict[str, str] = {}
+    seen: set[int] = set()
+    h = hashlib.sha256()
+
+    def visit(qual: str, obj: Any, depth: int = 0) -> None:
+        if id(obj) in seen or depth > 4:
+            return
+        seen.add(id(obj))
+        if isinstance(obj, (staticmethod, classmethod)):
+            obj = obj.__func__
+        if isinstance(obj, property):
+            for f in (obj.fget, obj.fset, obj.fdel):
+                if f is not None:
+                    visit(qual, f, depth + 1)
+        elif isinstance(obj, types.FunctionType):
+            h.update(f"{qual}\0".encode() + _code_digest(obj.__code__))
+        elif isinstance(obj, functools.partial):
+            visit(qual, obj.func, depth + 1)
+            h.update(repr((obj.args, sorted(obj.keywords))).encode())
+        elif isinstance(obj, type):
+            for k, v in sorted(obj.__dict__.items()):
+                visit(f"{qual}.{k}", v, depth + 1)
+        elif _is_triton(obj):
+            h.update(f"{qual}\0{getattr(obj, 'src', '')}".encode())
+            if hasattr(obj, "fn"):
+                visit(qual, obj.fn, depth + 1)
+        elif hasattr(obj, "__wrapped__"):
+            visit(qual, obj.__wrapped__, depth + 1)
+
+    for name in sorted(modules):
+        mod = sys.modules.get(name)
+        for k, v in sorted(vars(mod).items()) if mod else ():
+            if getattr(v, "__module__", name) == name and not k.startswith(_NOT_CODE):
+                h = hashlib.sha256()
+                visit(f"{name}.{k}", v)
+                out[f"{name}.{k}"] = h.hexdigest()[:16]
+    return out
 
 
 def source_hash(source: str | bytes) -> str:
@@ -171,6 +289,46 @@ def _guard_torch_library():
             setattr(obj, name, value)
 
 
+def defined_names(code: types.CodeType) -> frozenset[str]:
+    """Names a module's source binds at top level (def, class, import, =)."""
+    import dis
+
+    return frozenset(i.argval for i in dis.get_instructions(code)
+                     if i.opname in ("STORE_NAME", "STORE_GLOBAL"))
+
+
+#: module name -> names its top-level code used, recorded at import time.
+IMPORT_NAMES: dict[str, frozenset[str]] = {}
+
+
+def record_import_names(prefixes: tuple[str, ...]) -> None:
+    """Remember the top-level names of every module under `prefixes` as it is
+    imported, so that later the names its old source bound are known."""
+    from importlib.machinery import SourceFileLoader
+
+    get_code = SourceFileLoader.get_code
+    if getattr(get_code, "_hotswap", False):
+        get_code._hotswap.update(prefixes)
+        return
+    wanted = set(prefixes)
+
+    def recording_get_code(self, fullname):
+        code = get_code(self, fullname)
+        if code is not None and fullname.startswith(tuple(wanted)):
+            IMPORT_NAMES[fullname] = frozenset(code.co_names)
+        return code
+
+    recording_get_code._hotswap = wanted
+    SourceFileLoader.get_code = recording_get_code
+
+
+def old_defined_names(mod: types.ModuleType) -> frozenset[str] | None:
+    """Top-level names of the source the live module was built from: from the
+    last reload, or recorded at import; None when unknown."""
+    known = mod.__dict__.get("__hotswap_defined__")
+    return known if known is not None else IMPORT_NAMES.get(mod.__name__)
+
+
 def stage_module(name: str, source: str | None = None) -> types.ModuleType:
     """Execute the current source of live module `name` into a new module
     object that is *not* installed in sys.modules."""
@@ -186,6 +344,9 @@ def stage_module(name: str, source: str | None = None) -> types.ModuleType:
             setattr(staged, attr, getattr(live, attr))
     staged.__builtins__ = builtins
     staged.__hotswap_source_hash__ = source_hash(source)
+    staged.__hotswap_source__ = source
+    staged.__hotswap_identifiers__ = frozenset(re.findall(r"[A-Za-z_]\w*", source))
+    staged.__hotswap_defined__ = defined_names(code)
     with contextlib.ExitStack() as stack:
         for guard in STAGING_GUARDS:
             stack.enter_context(guard())
@@ -206,11 +367,30 @@ class ModuleReport:
     rebound: list[str] = dataclasses.field(default_factory=list)
     replaced: list[str] = dataclasses.field(default_factory=list)
     kept_state: list[str] = dataclasses.field(default_factory=list)
+    #: State replaced by the new source's value (Options.refresh_state).
+    refreshed: list[str] = dataclasses.field(default_factory=list)
+    #: Kept state whose plain-data initial value changed in the source: the
+    #: edit does not take effect until a restart.
+    stale_state: list[str] = dataclasses.field(default_factory=list)
+    #: Triton kernels whose code changed (their callers' caches are reset too).
+    kernels_changed: list[str] = dataclasses.field(default_factory=list)
     init_changed: list[str] = dataclasses.field(default_factory=list)
+    #: Names deleted from the source, deleted from the live module / class too.
+    #: Deleted functions still referenced elsewhere raise when called.
+    removed: list[str] = dataclasses.field(default_factory=list)
+    #: Functions created at runtime from changed nested code (closures,
+    #: lambdas returned by factories) that now run the new code ...
+    closures_patched: list[str] = dataclasses.field(default_factory=list)
+    #: ... and those that cannot (inner function deleted, or its captured
+    #: variables changed): they keep the old code until a restart.
+    stale_closures: list[str] = dataclasses.field(default_factory=list)
+    #: Static communication impact of the changed functions (comm_change).
+    comm: list[str] = dataclasses.field(default_factory=list)
 
     @property
     def is_noop(self) -> bool:
-        return not (self.changed or self.added or self.rebound or self.replaced)
+        return not (self.changed or self.added or self.rebound or self.replaced
+                    or self.removed or self.refreshed)
 
     def to_dict(self) -> dict:
         return dataclasses.asdict(self)
@@ -219,7 +399,10 @@ class ModuleReport:
 class Patcher:
     """Applies staged modules onto live ones and records how to undo it."""
 
-    def __init__(self) -> None:
+    def __init__(self, refresh_state: list[str] | None = None) -> None:
+        #: "module.name" patterns of state to take from the new source instead
+        #: of keeping (Options.refresh_state).
+        self.refresh_state = list(refresh_state or [])
         self._undo: list[Callable[[], None]] = []
         # id(staged object) -> live object, for remapping references.
         self._map: dict[int, Any] = {}
@@ -260,6 +443,31 @@ class Patcher:
                     setattr(obj, name, old)
 
         self._undo.append(undo)
+
+    def _remove(self, owner: Any, name: str, qual: str) -> None:
+        """Delete a name the new source no longer defines (undoable). A deleted
+        function keeps its identity for whoever still holds it, but calling it
+        raises instead of silently running the removed code."""
+        d = owner if isinstance(owner, dict) else owner.__dict__
+        old = d[name]
+        fn = old.__func__ if isinstance(old, staticmethod | classmethod) else old
+        # only a function defined right here: an imported one belongs elsewhere
+        if (isinstance(fn, types.FunctionType) and not fn.__code__.co_freevars
+                and f"{fn.__module__}.{fn.__qualname__}" == qual):
+            self._set(fn, "__code__", _tombstone(qual, fn.__code__))
+        if isinstance(owner, dict):
+            del owner[name]
+        else:
+            delattr(owner, name)
+
+        def undo(owner=owner, name=name, old=old):
+            if isinstance(owner, dict):
+                owner[name] = old
+            else:
+                setattr(owner, name, old)
+
+        self._undo.append(undo)
+        self._report.removed.append(qual)
 
     def _set_cell(self, cell: types.CellType, value: Any) -> None:
         try:
@@ -375,6 +583,7 @@ class Patcher:
                 self._set_cell(lcell, nv)
         if changed and self._report is not None:
             self._report.changed.append(nc.co_qualname)
+            self._report.comm += comm_change(nc.co_qualname, lc, nc)
             if nc.co_name == "__init__":
                 self._report.init_changed.append(nc.co_qualname)
         return True
@@ -436,8 +645,125 @@ class Patcher:
             self._set(owner, name, self._rehome_any(new, owner))
             report.replaced.append(qual)
             return
+        if self._patch_object(qual, live, new):
+            return
         # Anything else on a class is state (registries, caches): keep it.
+        self._keep_state(qual, live, new, owner, name)
+
+    # -- callable objects built by decorators ---------------------------------
+    def _patch_object(self, qual: str, live: Any, new: Any) -> bool:
+        """Triton kernels (with autotune/heuristics), lru_cache and partial
+        objects: patched in place, keeping identity. False if not one."""
+        if type(live) is not type(new):
+            return False
+        report = self._report
+        if _is_triton(live):
+            if self._patch_triton(live, new):
+                report.changed.append(qual)
+                report.kernels_changed.append(qual)
+            return True
+        if isinstance(live, functools._lru_cache_wrapper):
+            lw, nw = live.__wrapped__, new.__wrapped__
+            if not isinstance(lw, types.FunctionType) or not isinstance(
+                nw, types.FunctionType
+            ):
+                return False
+            n = len(report.changed)
+            if not self.patch_function(lw, nw, None):
+                raise PatchError(f"{qual}: cached function changed its closure")
+            if len(report.changed) > n:
+                live.cache_clear()  # results of the old code
+            self._map[id(new)] = live
+            return True
+        if isinstance(live, functools.partial):
+            state = (self.remap(new.func), self.remap(new.args),
+                     self.remap(new.keywords), self.remap(vars(new)))
+            old = (live.func, live.args, live.keywords, dict(vars(live)))
+            if state[0] is not old[0] or state[1:] != old[1:]:
+                live.__setstate__(state)
+                self._undo.append(lambda: live.__setstate__(old))
+                report.changed.append(qual)
+            self._map[id(new)] = live
+            return True
+        return False
+
+    def _replace_state(self, obj: Any, state: dict) -> None:
+        old = dict(vars(obj))
+        self._keepalive.append(old)  # e.g. compiled kernels a CUDA graph uses
+        vars(obj).clear()
+        vars(obj).update(state)
+
+        def undo(obj=obj, old=old):
+            vars(obj).clear()
+            vars(obj).update(old)
+
+        self._undo.append(undo)
+
+    def _patch_triton(self, live: Any, new: Any) -> bool:
+        from triton.runtime.jit import JITCallable
+
+        self._map[id(new)] = live
+        if isinstance(live, JITCallable):
+            if _object_sig(live, new) == _object_sig(new, live):
+                self._map[id(new.fn)] = live.fn
+                return False
+            state = {k: self.remap(v) for k, v in vars(new).items()}
+            state["fn"] = self.rehome(new.fn)
+            state["__globals__"] = self._live_globals
+            if "device_caches" in state:  # bound to `new`'s create_binder
+                state["device_caches"] = type(state["device_caches"])(live.create_binder)
+            self._replace_state(live, state)
+            self._invalidate_kernel_callers(live)
+            return True
+        inner = getattr(live, "fn", None)
+        if inner is None or type(inner) is not type(new.fn) or not _is_triton(inner):
+            raise PatchError(f"unsupported Triton wrapper {type(live).__name__}")
+        changed = self._patch_triton(inner, new.fn)
+        if not changed and _object_sig(live, new) == _object_sig(new, live):
+            return False
+        # Autotune configs, heuristics...; a fresh autotune cache.
+        state = {k: self.remap(v) for k, v in vars(new).items()}
+        state["fn"] = inner
+        self._replace_state(live, state)
+        return True
+
+    def _invalidate_kernel_callers(self, changed: Any) -> None:
+        """Kernels inline the kernels they call and cache that in their hash
+        and compiled binaries: reset every caller, transitively."""
+        kernels = _all_kernels()
+        dirty = {id(changed)}
+        grew = True
+        while grew:
+            grew = False
+            for k in kernels:
+                if id(k) in dirty or k.__dict__.get("hash") is None and not k.__dict__.get(
+                    "device_caches"
+                ):
+                    continue
+                if any(id(v) in dirty for v in _referenced(k)):
+                    for name, value in (("hash", None), ("used_global_vals", {})):
+                        self._set(k.__dict__, name, value)
+                    if "device_caches" in k.__dict__:
+                        self._keepalive.append(k.device_caches)
+                        self._set(k.__dict__, "device_caches",
+                                  type(k.device_caches)(k.create_binder))
+                    dirty.add(id(k))
+                    grew = True
+
+    def _keep_state(self, qual: str, live: Any, new: Any, owner: Any, name: str) -> None:
+        report = self._report
+        full = f"{report.module}.{qual}"
+        if any(full == p or fnmatch.fnmatch(full, p) for p in self.refresh_state):
+            # Asked for: take the value the new source builds (a fresh cache,
+            # registry, config object), as a restart would.
+            self._set(owner, name, self._rehome_any(new, None))
+            report.refreshed.append(qual)
+            return
         report.kept_state.append(qual)
+        # A non-empty literal table (not a cache that starts empty) that was
+        # edited: report it rather than silently keep the old value.
+        if new and type(live) is type(new) and is_plain_data(new) and live != new:
+            report.stale_state.append(qual)
 
     def _rehome_any(self, value: Any, owner: type | None) -> Any:
         if isinstance(value, types.FunctionType):
@@ -503,6 +829,17 @@ class Patcher:
             ):
                 continue
             self._patch_attr(live, name, lv, nv)
+        # Members deleted from the class body.
+        prefix = live.__qualname__ + "."
+        for name, lv in list(live.__dict__.items()):
+            if name in new.__dict__ or name in _SKIP_CLASS_NAMES or (
+                    name.startswith("__") and name.endswith("__")):
+                continue
+            fn = lv.__func__ if isinstance(lv, staticmethod | classmethod) else lv
+            fn = fn.fget if isinstance(fn, property) else fn
+            if isinstance(fn, types.FunctionType | type) and getattr(
+                    fn, "__qualname__", "").startswith(prefix):
+                self._remove(live, name, f"{live.__module__}.{prefix}{name}")
 
     # -- modules -------------------------------------------------------------
     def patch_module(self, live: types.ModuleType, staged: types.ModuleType) -> ModuleReport:
@@ -519,6 +856,8 @@ class Patcher:
                 isinstance(obj, types.FunctionType | type)
             )
 
+        old_nested = _nested_codes(v for v in ld.values() if defined_here(v))
+
         # Pass 1: map staged definitions onto live ones, so references between
         # them (defaults, closures, bases, class attrs) resolve to live objects.
         for key, nv in sd.items():
@@ -533,7 +872,7 @@ class Patcher:
 
         # Pass 2: apply.
         for key, nv in sd.items():
-            if key in _SKIP_MODULE_NAMES or key == "__hotswap_source_hash__":
+            if key in _SKIP_MODULE_NAMES or key.startswith("__hotswap_"):
                 continue
             lv = ld.get(key, _MISSING)
             if lv is nv:
@@ -576,10 +915,58 @@ class Patcher:
                     self._set(ld, key, self.remap(nv))
                     report.rebound.append(key)
                 continue
+            if self._patch_object(key, lv, nv):
+                continue
             # Module-level state (dicts, caches, loggers, instances): keep live.
-            report.kept_state.append(key)
+            self._keep_state(key, lv, nv, ld, key)
+        # Names the old source bound at top level and the new one does not.
+        # Names set at runtime by other code (or generated in loops) are not
+        # in the old source's bindings and stay; so does a name the new source
+        # still mentions (e.g. a global its functions assign later).
+        # Without a record of the old source (a module imported before the
+        # plugin loaded), only functions and classes provably defined at top
+        # level of this file are deleted.
+        old = old_defined_names(live)
+        idents = sd.get("__hotswap_identifiers__", frozenset())
+        path = getattr(live, "__file__", None)
+        for key in sorted(set(ld) - set(sd)):
+            if key in idents or (key.startswith("__") and key.endswith("__")):
+                continue
+            if old is not None and key in old or old is None and _defined_in(
+                    ld[key], name, key, path):
+                self._remove(ld, key, f"{name}.{key}")
+        if "__hotswap_defined__" in sd:
+            self._set(ld, "__hotswap_defined__", sd["__hotswap_defined__"])
+        self._patch_closures(old_nested, _nested_codes(
+            v for v in sd.values() if defined_here(v)), getattr(live, "__file__", None))
         self._report = None
         return report
+
+    def _patch_closures(self, old: dict, new: dict, path: str | None) -> None:
+        """Functions made at runtime by the module's code (a factory's inner
+        function or lambda stored somewhere) hold the old nested code object:
+        give them the new one when it is unambiguous."""
+        digest = lambda codes: sorted(_code_digest(c) for c in codes)  # noqa: E731
+        changed = {q for q, codes in old.items() if digest(codes) != digest(new.get(q, []))}
+        if not changed or path is None:
+            return
+        for f in all_objects():
+            if type(f) is not types.FunctionType or f.__code__.co_filename != path:
+                continue
+            code = f.__code__
+            if code.co_qualname not in changed:
+                continue
+            cands = new.get(code.co_qualname, [])
+            if any(_code_digest(c) == _code_digest(code) for c in cands):
+                continue  # already made from the new code
+            # same captured variables and parameters (defaults belong to the
+            # function object, made when the factory ran)
+            fits = [c for c in cands if _same_interface(c, code)]
+            if len(fits) == 1:
+                self._set(f, "__code__", fits[0])
+                self._report.closures_patched.append(code.co_qualname)
+            else:
+                self._report.stale_closures.append(code.co_qualname)
 
     def _adopt_new_class(self, cls: type) -> None:
         """A class that only exists in the new code: point its methods at the
@@ -599,9 +986,154 @@ class Patcher:
                 self._adopt_new_class(value)
 
 
-def iter_instances(classes: set[type]) -> Iterator[Any]:
+def _same_interface(a: types.CodeType, b: types.CodeType) -> bool:
+    n = a.co_argcount + a.co_kwonlyargcount
+    return (a.co_freevars == b.co_freevars and a.co_argcount == b.co_argcount
+            and a.co_posonlyargcount == b.co_posonlyargcount
+            and a.co_kwonlyargcount == b.co_kwonlyargcount
+            and a.co_varnames[:n] == b.co_varnames[:n]
+            and a.co_flags & 0x0C == b.co_flags & 0x0C)  # *args, **kwargs
+
+
+def _nested_codes(objs: Iterator[Any]) -> dict[str, list[types.CodeType]]:
+    """co_qualname -> code objects of the functions nested inside these
+    functions and classes (closures, lambdas, inner defs)."""
+    out: dict[str, list[types.CodeType]] = {}
+    seen: set[int] = set()
+
+    def walk_code(code: types.CodeType) -> None:
+        for c in code.co_consts:
+            if isinstance(c, types.CodeType):
+                if "<locals>" in c.co_qualname:
+                    out.setdefault(c.co_qualname, []).append(c)
+                walk_code(c)
+
+    def walk(obj: Any) -> None:
+        if id(obj) in seen:
+            return
+        seen.add(id(obj))
+        if isinstance(obj, staticmethod | classmethod):
+            obj = obj.__func__
+        if isinstance(obj, property):
+            for f in (obj.fget, obj.fset, obj.fdel):
+                if f is not None:
+                    walk(f)
+        elif isinstance(obj, types.FunctionType):
+            walk_code(obj.__code__)
+        elif isinstance(obj, type):
+            for v in list(vars(obj).values()):
+                if not isinstance(v, type) or v.__qualname__.startswith(
+                        obj.__qualname__ + "."):
+                    walk(v)
+
+    for o in objs:
+        walk(o)
+    return out
+
+
+def _defined_in(obj: Any, module: str, key: str, path: str | None) -> bool:
+    """`obj` comes from a top-level `def key` / `class key` in this file."""
+    if getattr(obj, "__module__", None) != module or getattr(
+            obj, "__qualname__", None) != key:
+        return False
+    if isinstance(obj, types.FunctionType):
+        return obj.__code__.co_filename == path
+    if isinstance(obj, type):
+        return any(isinstance(v, types.FunctionType) and v.__code__.co_filename == path
+                   for v in vars(obj).values())
+    return False
+
+
+def _tombstone(qual: str, code: types.CodeType) -> types.CodeType:
+    msg = (f"{qual} was deleted from the source and hot-reloaded away, but "
+           "something still calls it (restart to drop the stale reference)")
+    ns: dict = {}
+    exec(f"def removed(*args, **kwargs):\n    raise RuntimeError({msg!r})", ns)
+    return ns["removed"].__code__.replace(co_name=code.co_name,
+                                          co_qualname=code.co_qualname,
+                                          co_filename=code.co_filename)
+
+
+def _is_triton(obj: Any) -> bool:
+    mod = type(obj).__dict__.get("__module__")
+    return isinstance(mod, str) and mod.startswith("triton.") and hasattr(obj, "fn")
+
+
+_NOT_IN_SIG = {"hash", "used_global_vals", "device_caches", "cache", "starting_line_number",
+               "def_file_line_number", "def_file_col_number", "raw_src", "_hash_lock",
+               "fn", "base_fn", "__globals__", "kernel", "signature", "params"}
+
+
+_KERNEL_SIG = ("_src", "do_not_specialize", "do_not_specialize_on_alignment", "debug",
+               "noinline", "launch_metadata", "pre_run_hooks")
+
+
+def _object_sig(obj: Any, other: Any) -> dict:
+    """What defines a Triton kernel/wrapper, minus caches and line numbers
+    (and, for wrappers, attributes set lazily on one side only)."""
+    from triton.runtime.jit import JITCallable
+
+    def sig(v: Any) -> Any:
+        if isinstance(v, types.FunctionType):
+            return code_fingerprint(v.__code__)
+        if isinstance(v, list | tuple):
+            return [sig(x) for x in v]
+        if is_plain_data(v):
+            return v
+        r = repr(v)
+        return type(v).__name__ if " at 0x" in r else r
+
+    d = vars(obj)
+    keys = (_KERNEL_SIG if isinstance(obj, JITCallable)
+            else (d.keys() & vars(other).keys()) - _NOT_IN_SIG)
+    return {k: sig(d.get(k)) for k in keys}
+
+
+def _all_kernels() -> list[Any]:
+    """Triton JIT functions reachable from loaded modules."""
+    from triton.runtime.jit import JITCallable
+
+    out, seen = [], set()
+    for mod in list(sys.modules.values()):
+        for v in list(getattr(mod, "__dict__", {}).values()):
+            while _is_triton(v) and not isinstance(v, JITCallable):
+                v = v.fn
+            if isinstance(v, JITCallable) and id(v) not in seen:
+                seen.add(id(v))
+                out.append(v)
+    return out
+
+
+def _referenced(kernel: Any) -> Iterator[Any]:
+    """Globals a kernel's code names, including `module.attr` references."""
+    names = kernel.fn.__code__.co_names
+    g = kernel.__globals__
+    for n in names:
+        v = g.get(n, _MISSING)
+        if v is _MISSING:
+            continue
+        yield v
+        if isinstance(v, types.ModuleType):
+            for a in names:
+                if a in v.__dict__:
+                    yield v.__dict__[a]
+
+
+def all_objects() -> list[Any]:
+    """Every object the GC tracks, including those vLLM froze after startup
+    (gc.freeze hides them from gc.get_objects)."""
     import gc
 
-    for obj in gc.get_objects():
+    if not gc.get_freeze_count():
+        return gc.get_objects()
+    gc.unfreeze()
+    gc.collect()
+    objs = gc.get_objects()
+    gc.freeze()
+    return objs
+
+
+def iter_instances(classes: set[type]) -> Iterator[Any]:
+    for obj in all_objects():
         if type(obj) in classes:
             yield obj

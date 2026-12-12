@@ -3,8 +3,9 @@
 usage: python e2e_async.py {eager,graph} [model]
 
 1. throughput before any swap
-2. swap the model code while 8 long requests are streaming: none may fail,
-   each output must switch from normal tokens to the new behaviour
+2. swap the model code while 8 long requests are streaming, with
+   inflight="recompute": none may fail, each output must switch from normal
+   tokens to the new behaviour
 3. a numerically non-trivial change (MLP output * 1.5): hot output must equal a
    cold start of the same code, token for token (cold verification)
 4. revert, throughput again
@@ -25,6 +26,11 @@ from vllm.v1.engine.async_llm import AsyncLLM
 
 from vllm_hotswap import hot_reload_async
 from vllm_hotswap.coldcheck import cold_run, compare
+
+import signal as _signal  # noqa: E402
+
+# a timeout or kill runs the finally blocks that restore edited sources
+_signal.signal(_signal.SIGTERM, lambda *_: sys.exit(143))
 
 MODE = sys.argv[1]
 MODEL = sys.argv[2] if len(sys.argv) > 2 else "Qwen/Qwen3-0.6B"
@@ -85,7 +91,7 @@ async def main():
         n_before = [s[-1][1] for s in stamps]
         with edited(QWEN3, FWD_OLD, FWD_OLD.replace("return hidden_states", "return hidden_states * 0")):
             t_swap = time.perf_counter()
-            reports = await hot_reload_async(engine)
+            reports = await hot_reload_async(engine, inflight="recompute")
             t_done = time.perf_counter()
         outs = await asyncio.gather(*tasks)
         ok = reports[0]["status"] == "committed" and all(len(o) == 300 for o in outs)

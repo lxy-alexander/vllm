@@ -19,6 +19,11 @@ from vllm_hotswap import hot_reload  # noqa: E402
 from vllm_hotswap.coldcheck import cold_run, compare  # noqa: E402
 
 MODE, _, EXECUTOR = sys.argv[1].partition("+")
+import signal as _signal  # noqa: E402
+
+# a timeout or kill runs the finally blocks that restore edited sources
+_signal.signal(_signal.SIGTERM, lambda *_: sys.exit(143))
+
 MODEL = "Qwen/Qwen3-0.6B"
 QWEN3 = os.path.join(os.path.dirname(vllm.__file__), "model_executor/models/qwen3.py")
 INIT_OLD = "        self.mlp = Qwen3MLP(\n"
