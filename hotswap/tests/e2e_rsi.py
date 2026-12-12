@@ -82,6 +82,11 @@ def main():
         checks["preview"] = prev["status"] == "dry_run" and prev["predicted_action"] == {
             "eager": "python", "graph": "graphs", "compile": "compile"}[MODE]
         checks["preview_restored"] = digest() == before
+        # a change the live engine cannot see (read at startup): a note says so
+        envs = text("vllm/envs.py")
+        pn = rt.preview({"files": {"vllm/envs.py": envs + "\n# unused\n"}})
+        checks["preview_note"] = (any("vllm/envs.py" in n for n in pn.get("notes", []))
+                                  and text("vllm/envs.py") == envs)
 
         # 1. numerics-preserving change (as a diff): same
         same = edit(QWEN3, FWD_OLD, MUL1 + FWD_OLD)
@@ -95,6 +100,7 @@ def main():
             r["correctness"]["max_abs"] == 0.0 or r["correctness"]["pass"])
         checks["same"] = r1["verdict"] == "same" and exact(r1)
         checks["timestamps"] = (r1["ended"] > r1["started"] and r1["idle_s"] >= 0
+                                and r1["elapsed_s"] >= 0
                                 and r1["ended"] - r1["started"] >= r1["timings"]["total_s"] - 0.01)
         checks["restored_after_trial"] = digest() == before
 
@@ -187,6 +193,11 @@ def main():
                           "kernels": (prof.get("workers") or [{}])[0].get("kernels", [])[:3],
                           "engine": (prof.get("engine") or {}).get(
                               "vllm_by_cumulative_time", [])[:5]}
+        w0 = prof["workers"][0]
+        checks["profile_attribution"] = (
+            any("qwen3.py" in k.get("launched_by", "") for k in w0["kernels"][:5])
+            and any("qwen3.py" in o["at"] for o in w0.get("ops", [])[:5]))
+        out["profile"]["ops"] = w0.get("ops", [])[:3]
         checks["profile"] = (not prof.get("error") and prof["workers"][0]["kernels"]
                              and prof["workers"][0]["gpu_busy_s"] > 0
                              and any("scheduler.py" in r["fn"] for r in
@@ -195,6 +206,12 @@ def main():
                              and pc.get("code") == "candidate" and not pc.get("error")
                              and pc["wall_s"] > prof["wall_s"])
         checks["profile_restored"] = text(SCHED) == orig_sched
+        checks["profile_unprofiled"] = 0 < prof.get("unprofiled_s", 0) < prof["wall_s"]
+        # 8d. a stale baseline is measured again before the trial
+        keep, rt.refresh_s = rt.refresh_s, 0
+        rf = rt.trial({"files": {SCHED: orig_sched + "\n"}}, label="refresh")
+        rt.refresh_s = keep
+        checks["baseline_refresh"] = "rebaseline_s" in rf["timings"] and rf["verdict"] == "same"
         rs = [r1, r2, r3, r4, r5, r6, r8, r9, rb]
         if MODE == "eager":
             # 9. the process dies: crashed, the engine restarts on the baseline
@@ -250,6 +267,20 @@ def main():
             checks["restart_required"] = (r11["reload"].get("action") == "restart"
                                           and r11["correctness"]["pass"])
             rs += [r10, ok, r11]
+        # 11. a candidate that changes state outside the reloaded code (a
+        #     method of a class in another module): reverting the code leaves
+        #     it behind; the trial notices and restarts the engine
+        leak = text(QWEN3) + (
+            "\nfrom vllm.model_executor.layers import logits_processor as _lp\n"
+            "_get = _lp.LogitsProcessor._get_logits\n"
+            "_lp.LogitsProcessor._get_logits = lambda self, *a, **k: _get(self, *a, **k) * 0.5\n")
+        n = rt.restarts
+        rl = rt.trial({"files": {QWEN3: leak}}, label="leak")
+        out["leak"] = {k: rl.get(k) for k in ("verdict", "leaked_state", "timings")}
+        rc = rt.trial({"files": {SCHED: slow}}, perf=False, label="after-leak")
+        checks["leaked_state"] = (rl["verdict"] == "incorrect" and "leaked_state" in rl
+                                  and rt.restarts == n + 1 and exact(rc))
+        rs += [rf, rl, rc]
         out["timings"] = {r["label"]: r["timings"] for r in rs}
     finally:
         rt.close()

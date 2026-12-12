@@ -1,10 +1,17 @@
 """Where the time goes, around a workload the caller runs in between start
 and stop: cProfile in the engine-core process (scheduler, input preparation,
 output processing), cProfile and torch.profiler (GPU kernels) on every worker.
+
+Call "attrib_start" / "attrib_stop" right after "stop": CUPTI is detached
+only at the end of that pass. The attribution pass records which
+operation and which line of vLLM launched each kernel. CUDA graph replays
+launch kernels without any CPU operation, so that pass runs the model
+eagerly (the graphs are ignored while it lasts): same shapes, same kernels.
 """
 
 from __future__ import annotations
 
+import collections
 import cProfile
 import os
 import pstats
@@ -37,9 +44,6 @@ def _python_top(prof: cProfile.Profile, rows: int) -> dict:
 def worker_start(worker: Any, engine_pid: int) -> dict:
     import torch
 
-    # without it CUPTI stays attached after stop: every later kernel launch is
-    # slower (5-14% measured), and so is every later trial
-    os.environ.setdefault("TEARDOWN_CUPTI", "1")
     prof = torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CUDA])
     prof.start()
     _STATE["torch"] = prof
@@ -61,6 +65,10 @@ def worker_stop(worker: Any, rows: int) -> dict:
     py = _STATE.pop("py", None)
     if py is not None:
         py.disable()
+    # CUPTI stays attached for the attribution pass that follows: torn down
+    # here, the next session records no GPU kernels at all (seen with many
+    # short requests)
+    os.environ["TEARDOWN_CUPTI"] = "0"
     prof.stop()
     kernels = [e for e in prof.key_averages() if e.self_device_time_total > 0]
     busy = sum(e.self_device_time_total for e in kernels) / 1e6
@@ -76,11 +84,96 @@ def worker_stop(worker: Any, rows: int) -> dict:
     return out
 
 
+def _graph_managers(worker: Any) -> list:
+    m = getattr(getattr(worker, "model_runner", None), "cudagraph_manager", None)
+    return [m] if m is not None and hasattr(m, "_graphs_captured") else []
+
+
+def attrib_start(worker: Any) -> dict:
+    import torch
+
+    _STATE["graphs"] = [(m, m._graphs_captured) for m in _graph_managers(worker)]
+    for m, _ in _STATE["graphs"]:
+        m._graphs_captured = False  # dispatch falls back to eager
+    from torch.profiler import _ExperimentalConfig
+
+    # (without verbose the Python stacks of operations stay empty)
+    prof = torch.profiler.profile(activities=[torch.profiler.ProfilerActivity.CPU,
+                                              torch.profiler.ProfilerActivity.CUDA],
+                                  with_stack=True,
+                                  experimental_config=_ExperimentalConfig(verbose=True))
+    prof.start()
+    _STATE["attrib"] = prof
+    return {"ok": True}
+
+
+def _where(stack: list[str]) -> str:
+    """The vLLM lines that led to an operation (innermost first in `stack`),
+    model file first."""
+    def short(f: str) -> str:
+        return f[f.rfind("/vllm/") + 1:] if "/vllm/" in f else f
+
+    ours = [short(f) for f in stack if f.startswith("vllm/") or "/vllm/" in f]
+    ours = [f for f in ours if f.startswith("vllm/") and "vllm_hotswap" not in f]
+
+    model = [f for f in ours if "/model_executor/models/" in f]
+    picked = ([model[0]] if model else []) + [f for f in ours[:2] if f not in model[:1]]
+    return " <- ".join(picked[:3]) or "(no vLLM frame)"
+
+
+def attrib_stop(worker: Any, rows: int) -> dict:
+    import torch
+
+    prof = _STATE.pop("attrib", None)
+    try:
+        if prof is None:
+            return {"ok": False, "error": "not profiling"}
+        torch.cuda.synchronize()
+        # detach CUPTI now: left attached, every later kernel launch is slower
+        # (5-14% measured), and so is every later trial
+        os.environ["TEARDOWN_CUPTI"] = "1"
+        prof.stop()
+    finally:
+        for m, captured in _STATE.pop("graphs", []):
+            m._graphs_captured = captured
+    ops: dict[tuple, dict] = {}
+    by_kernel: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
+    total = 0.0
+    for e in prof.events():
+        if not e.kernels or getattr(e, "is_legacy", False):
+            continue
+        p = e  # inner operations (aten::mm under aten::linear) have no stack
+        while p is not None and not p.stack:
+            p = p.cpu_parent
+        where = _where(p.stack if p is not None else [])
+        a = ops.setdefault((e.name, where), {"op": e.name, "at": where, "calls": 0,
+                                            "device_ms": 0.0, "kernels": collections.Counter()})
+        a["calls"] += 1
+        for k in e.kernels:
+            ms = k.duration / 1e3
+            a["device_ms"] += ms
+            a["kernels"][k.name[:120]] += ms
+            by_kernel[k.name[:160]][f"{e.name} at {where}"] += ms
+            total += ms
+    top = sorted(ops.values(), key=lambda a: -a["device_ms"])[:rows]
+    return {"ok": True, "rank": getattr(worker, "rank", None),
+            "ops": [{**a, "device_ms": round(a["device_ms"], 3),
+                     "share": round(a["device_ms"] / total, 4) if total else 0.0,
+                     "kernels": [k for k, _ in a["kernels"].most_common(2)]} for a in top],
+            # kernel name -> the operation that spends most time in it
+            "launched_by": {k: c.most_common(1)[0][0] for k, c in by_kernel.items()}}
+
+
 def hotswap_profile(self: Any, action: str, rows: int = 25) -> dict:
     """EngineCore utility: "start" or "stop" profiling this engine and its
     workers."""
     from .engine import _rpc
 
+    if action == "attrib_start":
+        out = _rpc(self, attrib_start, timeout=120)
+        return {"ok": all(r.get("ok") for r in out), "workers": out}
+    if action == "attrib_stop":
+        return {"ok": True, "workers": _rpc(self, attrib_stop, rows, timeout=600)}
     if action == "start":
         out = _rpc(self, worker_start, os.getpid(), timeout=120)
         _STATE["engine"] = cProfile.Profile()

@@ -654,9 +654,23 @@ class Patcher:
     def _patch_object(self, qual: str, live: Any, new: Any) -> bool:
         """Triton kernels (with autotune/heuristics), lru_cache and partial
         objects: patched in place, keeping identity. False if not one."""
+        report = self._report
+        if (isinstance(live, functools._lru_cache_wrapper)
+                and isinstance(new, types.FunctionType)
+                and isinstance(live.__wrapped__, types.FunctionType)
+                and live.__wrapped__.__qualname__ == new.__qualname__):
+            # wrapped while running (vllm.envs caches its __getattr__ once the
+            # engine is up): keep the wrapper and its cache unless the code
+            # changed, or every lookup after the reload goes uncached
+            n = len(report.changed)
+            if not self.patch_function(live.__wrapped__, new, None):
+                raise PatchError(f"{qual}: cached function changed its closure")
+            if len(report.changed) > n:
+                live.cache_clear()
+            self._map[id(new)] = live
+            return True
         if type(live) is not type(new):
             return False
-        report = self._report
         if _is_triton(live):
             if self._patch_triton(live, new):
                 report.changed.append(qual)
@@ -895,7 +909,8 @@ class Patcher:
                     if not self.patch_function(lv, nv, None):
                         self._set(ld, key, self.rehome(nv))
                         report.replaced.append(key)
-                else:
+                elif not (isinstance(nv, types.FunctionType)
+                          and self._patch_object(key, lv, nv)):
                     self._set(ld, key, self._rehome_any(nv, None))
                     report.replaced.append(key)
                 continue

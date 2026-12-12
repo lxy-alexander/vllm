@@ -339,6 +339,19 @@ def test_lru_cache_and_partial_are_patched(mod):
     assert (held_f(0), held_h(0)) == (1, 1)
 
 
+def test_function_cached_at_runtime_keeps_its_cache(mod):
+    # vllm.envs: __getattr__ is wrapped in functools.cache after startup
+    src = "def get(x):\n    return x + 1\n"
+    m, rewrite = mod(src)
+    m.get = functools.cache(m.get)
+    wrapper = m.get
+    assert wrapper(1) == 2
+    _, report = rewrite(src)  # reloaded, same code: cache kept
+    assert m.get is wrapper and wrapper.cache_info().currsize == 1
+    _, report = rewrite("def get(x):\n    return x + 100\n")
+    assert m.get is wrapper and wrapper(1) == 101  # new code, cache cleared
+
+
 def test_live_fingerprint_tracks_running_code(mod):
     """The rollback check compares this before prepare and after abort."""
     from vllm_hotswap.patcher import live_fingerprint

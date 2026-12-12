@@ -37,6 +37,8 @@ python -m vllm_hotswap.rsi --model Qwen/Qwen3-0.6B \
 - --journal：每次试验和接受追加一行 JSON，带开始时间 started、结束时间 ended，以及距上一次调用结束的空闲时间 idle_s（也就是 agent 思考的时间）。
 - --timeout：单次试验（以及接受、分析）的时限，秒。超时就杀掉引擎进程和 worker，按基线代码重启，结论为 timeout。默认按启动耗时估算：max(300, 3 × 启动 + 10 × 测速)。
 - --commit：源码根目录是 git 仓库时，每次接受自动提交被改的文件，提交信息里有试验 id、label 和速度比。
+- --budget：调用方（agent）的时间预算，秒。每个结果里带 elapsed_s 和 budget_left_s。
+- --refresh：基线速度的有效期，秒，默认 300。试验前发现基线比这更旧，就先退回基线代码重测一遍（结果的 timings.rebaseline_s）。A5000 上实测基线 10 分钟漂移约 1.7%，和默认噪声带 2% 差不多，不重测的话漂移会被当成候选的效果。引擎重启后下一次试验也会重测。
 
 启动时先生成参考输出（贪心，固定长度），再测一遍基线速度和留出负载，然后打印 RSI_READY。之后的接口：
 
@@ -45,7 +47,7 @@ python -m vllm_hotswap.rsi --model Qwen/Qwen3-0.6B \
 | POST /trial | 试一个候选：{"diff": "git diff 的内容"} 或 {"files": {"相对路径": "新内容"}}；可带 expect、perf、label |
 | POST /preview | 只预估代价（dry run），不改任何东西：返回 predicted_action（python / graphs / compile / rebuild / restart） |
 | POST /accept | {"id": 试验 id}，先跑留出负载，没有变慢才把候选定为新基线（status 为 accepted；变慢为 rejected_holdout，可带 "force": true 强制接受）；可带 "cold": true，用新进程冷启动再核对一遍 |
-| POST /profile | 跑一遍试验负载并分析时间花在哪：引擎进程和 worker 里的 Python 函数（自身时间、累计时间），每个 worker 的 GPU 内核（占 GPU 时间的比例）以及 GPU 忙碌时间 gpu_busy_s。不带候选分析基线，带 diff 或 files 分析候选；可带 workload、rows |
+| POST /profile | 跑一遍试验负载并分析时间花在哪：引擎进程和 worker 里的 Python 函数（自身时间、累计时间），每个 worker 的 GPU 内核（占 GPU 时间的比例，launched_by 是发出它的算子和 vLLM 代码行，模型文件在前）、按内核时间排的算子表 ops，以及 GPU 忙碌时间 gpu_busy_s。wall_s 是开着分析器的耗时（cProfile 让 Python 慢约一倍），unprofiled_s 是同一负载不开分析器的耗时，和 gpu_busy_s 比才能看出 GPU 有没有在等 CPU。不带候选分析基线，带 diff 或 files 分析候选；可带 workload、rows |
 | POST /rebaseline | 退回基线代码，重测基线速度和留出负载（GPU 频率漂移时用） |
 | GET /status | 当前基线、参考噪声、启动耗时、评估设置、负载名、时限、基线提交 |
 
@@ -67,6 +69,7 @@ if res["verdict"] == "better":
 3. 正确性：把参考输出接在 prompt 后面，用 prompt_logprobs 一次算出每个位置上参考 token 的 logprob（teacher forcing），和启动时的参考比较。不受"前面生成的 token 已经不同"影响，每个位置都能比到。
 4. 速度：正确性通过后，跑固定的合成负载（默认一组 decode 为主、一组 prefill 为主），每次前清空前缀缓存，重复多次取中位数，和基线比较。变化小于噪声带（基线和候选各自重复测量的半极差的 2 倍，且不小于 min_effect）就算"不变"。
 5. 把磁盘上的文件恢复成基线。引擎里仍然跑着候选代码，直到下一次试验（"延迟退回"）：下一次热更新从这个候选直接换到下一个候选，每轮只换一次代码；刚测过的候选被接受时也不用再换。
+   结论是 incorrect 或 crashed（引擎没重启）时例外：马上换回基线代码再做一次正确性检查。热更新只换代码，候选在运行时改掉的状态（例如 torch.backends.cuda.preferred_blas_library 这种进程级设置、对别的模块里的类打的补丁、挂在活对象上的属性）换回代码后还在。基线对不上参考时，说明候选留下了状态，引擎按基线代码重启，结果里有 leaked_state。
 6. 写日志，返回结果。
 
 返回结果的 verdict：
@@ -136,6 +139,7 @@ Claude Code 的 .mcp.json：
 - trial、preview、profile 不带 diff 时，候选就是 worktree 相对基线提交的改动（只取 allow 覆盖的目录，agent 在 worktree 里记的笔记不会被当成候选；新文件也算）。
 - worktree 不包含当前基线提交时（别的候选已经被接受）拒绝试验，提示先 sync，避免把已接受的改动退回去。
 - sync 把 worktree 切到基线提交，丢掉未提交的改动。
+- preview 和 trial 的结果里有 notes：改了只在启动时读的文件（vllm/config/、arg_utils.py、envs.py），或改了前端进程的代码（entrypoints、LLM、输入输出处理）时提示 agent 这些改动到不了正在跑的引擎。
 - 没有配置 RSI_WORKTREE 或运行时没开 --commit 时，agent 直接传 diff。
 
 实验结束后用 python -m vllm_hotswap.journal_report rsi_journal.jsonl 汇总记录：试验数、每小时试验数、各结论的个数、等待时间（试验和接受内部）和空闲时间（两次调用之间，即 agent 思考和改代码）及等待占比、试验耗时中位数、接受结果，以及每次接受后的 holdout_vs_start（时间, 比值），也就是进展曲线。
@@ -533,6 +537,34 @@ tests/e2e_rsi.py eager / graph / compile（H100 单卡）、tests/e2e_rsi.py eag
 - 报错位置：单卡时 worker 和引擎在同一个进程，异常的 traceback 直接可用。TP=2 时 worker 在别的进程，执行器只把异常消息传给引擎（"Worker failed with error 'boom'"）。现在插件在 worker 进程里记下异常的完整 traceback，试用期回滚时收集起来，试验结果里能看到出错的文件和行（qwen3.py 第 506 行）。
 - MCP：initialize、tools/list、status、profile、没有改动时的提示、preview、trial、accept（留出负载通过，生成提交，源码目录 HEAD 指向它）、worktree 落后于基线时拒绝、sync（切到新基线，worktree 里的笔记保留）、不在白名单的 diff 被拒，11 项通过。分析之后的试验速度变化 0.4%，判为不变。
 - H100 eager 下出现过一次：数值不变的改动在启动后的第一次试验里 max_abs 0.084，之后同一份代码的试验都是 0。可能是同一形状的 GEMM 在不同内存对齐下选了不同内核（启动时多跑了留出负载，显存分配位置变了）。在默认容差 0.1 以内，判为 same；真正改错的候选（hidden states 减半）偏差 3.7。
+
+### 2026-12-12 agent 试点（Claude Code 无头模式，A5000 单卡）
+
+布置：试验运行时用 --commit 和 --budget，源码目录是 git 仓库，agent 在 worktree 里改代码，只给 7 个 MCP 工具和读写文件的工具（不给 shell）。transcript 用 stream-json 记录，结束后用 journal_report 汇总。
+
+试点 1（Qwen3-8B，CUDA Graph，默认负载缩小后每次试验 19 s）：agent 连上了，调了 status 和两次 profile，判断 decode 的 GEMM 已经用到带宽的 85–90%、prefill 到峰值的 82%。它试着改 arg_utils 里 max_num_batched_tokens 的默认值，preview 显示 python（实际上这个改动到不了正在跑的引擎），它又改回去了。0 次试验，173 s 后停下，20 轮，1.03 美元。它反馈的困惑有 3 个：分析里不知道内核是哪行代码发出的；改配置为什么看起来能生效；2% 的阈值是什么意思。
+
+针对这些问题的修改：
+- 分析里加了内核归因（launched_by、ops）：另跑一小段 eager 负载（64 条请求，每条 4 个 token），开 with_stack 和 _ExperimentalConfig(verbose=True)，内核挂到前端算子上，沿 cpu_parent 往上找到 vLLM 代码行。两次分析之间不能卸载 CUPTI（卸载后再开的 profiler 记录到 0 个 GPU 事件），所以计时那次停止时 TEARDOWN_CUPTI=0，归因那次停止时 TEARDOWN_CUPTI=1。
+- preview 和 trial 结果里加了 notes，说明只在启动时读的配置和前端代码不会生效。
+- 说明里写清了快慢的判定规则（噪声带 = max(min_effect, 2 × 重复测量的半极差)），以及要用完整个预算。
+- 修了 vllm.envs 热更新的问题：vLLM 运行时用 functools.cache 包了 envs 的 \_\_getattr\_\_（enable_envs_cache），热更新把包装换成了新函数，缓存丢了，decode 慢了约 5.5%，一个空改动接受时被留出负载拒绝。现在 patcher 遇到被 functools 缓存包住的函数时，原地替换里面的函数、清空缓存，包装本身不换（tests/test_patcher.py 有对应的单元测试）。
+
+试点 2（Qwen3-0.6B，CUDA Graph，短请求负载：256 × 32→32 和 64 × 256→128，预算 25 分钟）：9 次试验，用时 536 s，每小时 60 次；试验耗时中位数 10.3 s；等待占 16%，其余是 agent 读代码和思考。结论：same 5 次、incorrect 3 次、unmeasured 1 次，没有 better，没有接受。86 轮，4.11 美元。agent 还剩 740 s 时就停了，理由是剩下的想法要么改数值，要么针对的 CPU 工作已经证明不在关键路径上。它试过的：allocate_slots 的 decode 快速路径（不变，调度器 CPU 和 GPU 是重叠的）；cuBLASLt（max_abs 0.12，超容差）；Qwen3 里改用已有的 fused_qk_norm_rope 算子（max_abs 0.12，1 个翻转）；每步内暂停 GC（不变）。
+
+试点 2 暴露的工具问题和修改：
+- 候选改了进程级状态（preferred_blas_library("cublaslt")），换回代码后设置还在，下一次试验在被污染的引擎上测，agent 只好自己写一个候选把设置改回去。现在 incorrect 或 crashed 后马上换回基线再查一遍正确性，对不上就重启引擎，结果里标 leaked_state。干净的情况下这一步约 0.2 s。
+- 候选挂在活对象上的属性换回代码后也还在：第一版里缓存的"不适用"标志让第二版的快速路径一直不生效。这一点工具没法自动发现，说明里写明了（同一个想法的新版本换个属性名）。
+- 基线 10 分钟漂移约 1.7%，候选一直比存的基线慢 1% 左右。现在基线超过 --refresh（默认 300 s）就在试验前重测。
+- cProfile 让 Python 慢约一倍，agent 一开始以为引擎是 CPU 瓶颈。分析结果加了 unprofiled_s。
+- agent 忘了 sync，上一个想法的改动混进了下一次试验。结果里一直有 files，说明里提醒它核对。
+
+验证（H100 单卡，Qwen3-0.6B）：tests/e2e_rsi.py eager 和 graph 全部通过，新增 3 项检查：
+- leaked_state：候选在模块里给 LogitsProcessor._get_logits 打补丁，结论 incorrect，带 leaked_state，引擎重启一次，下一次试验数值完全一致。
+- baseline_refresh：试验前重测基线 4.3 s。
+- profile_unprofiled。
+
+tests/e2e_mcp.py 的 11 项和单元测试也都通过。test_native 需要 ninja，登录节点上没有，跳过。
 
 ## 限制
 

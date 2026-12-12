@@ -32,19 +32,40 @@ second for Python-only code, longer when CUDA graphs or torch.compile have to
 be redone), checks it computes the same numbers as the baseline, and measures
 its speed against the baseline.
 
+Budget: results report elapsed_s and budget_left_s. Use the whole budget. A
+trial is cheap (its timings say how cheap), and a same, worse or incorrect
+verdict is information, not a failure: it rules an idea out for the price of
+one trial. Do not stop because the profile looks efficient; when the big
+kernels are near the hardware limit, look at what is left: CPU time between
+GPU work (wall_s much larger than gpu_busy_s), small kernels that could be
+fused or skipped, copies, padding, the sampler, the scheduler, the logits
+computation, work done every step that could be done once.
+
 Loop:
 1. status: model, editable files (allow / deny), workloads, baseline speed,
-   timeout, baseline commit.
+   timeout, baseline commit, budget.
 2. profile before guessing: where one run of a workload spends its time.
-   engine = the engine-core process (scheduler, batching, output handling);
-   workers = model runner Python and GPU kernels (share of GPU time). If
-   wall_s is much larger than gpu_busy_s, the GPU waits for the CPU.
+   engine: the engine-core process (scheduler, batching, output handling),
+     Python functions by own and cumulative time.
+   workers[i].kernels: GPU kernels by share of GPU time, each with
+     launched_by: the operation and the vLLM lines that launched it (model
+     file line first).
+   workers[i].ops: operations ranked by the GPU time of their kernels, with
+     the vLLM lines they come from.
+   wall_s vs gpu_busy_s: if wall_s is much larger, the GPU waits for the CPU.
+     wall_s is taken under the profilers, which slow Python down about 2x;
+     unprofiled_s is the same run without them, the one to compare with
+     gpu_busy_s.
    profile with candidate=true shows the same for your change.
 3. Edit the files in your worktree (or pass a unified diff with paths
    relative to the source root, e.g. vllm/v1/core/sched/scheduler.py).
 4. preview (optional): what loading it costs. predicted_action python (fast),
    graphs (CUDA graph recapture), compile (torch.compile, slower), restart
-   (tens of seconds: avoid when you can).
+   (tens of seconds). notes lists files whose change cannot reach the live
+   engine: configuration, argument defaults and environment variables are
+   read when the engine is built (the engine keeps what it started with),
+   and the frontend process (entrypoints, LLM, input/output processing) is
+   not reloaded. Change the code that uses a setting, not its default.
 5. trial. verdict:
    better     correct, faster on a workload and slower on none (confirmed on
               a freshly measured baseline)
@@ -57,6 +78,22 @@ Loop:
    timeout    never finished (a loop or deadlock): the engine was restarted
    rejected   could not be loaded: see reload.errors
    unmeasured perf=false, or expect=any
+   How faster / slower is decided, per workload: the change of the median
+   time counts only when it exceeds perf[workload].noise, which is the larger
+   of min_effect (status.eval.min_effect, 2% by default) and twice the
+   run-to-run spread measured on the baseline and on the candidate. Smaller
+   real gains read as same; several small changes together can clear it.
+   The baseline is measured again before a trial when it is older than a few
+   minutes (timings.rebaseline_s), so drift does not read as a change.
+   A reload swaps code, not state a candidate created at run time: an
+   attribute it set on a live object stays when the code goes back, so a
+   later version of the same idea must not rely on its own earlier flag (use
+   a new name). After an incorrect or crashed trial the baseline is checked
+   again; if it no longer matches the reference (the candidate changed a
+   global setting or patched another module), the engine is restarted and
+   the result says leaked_state.
+   Check files in each result: every uncommitted edit in the worktree is
+   part of the candidate.
 6. accept only a better trial (its id). Accepting also runs holdout workloads
    you never see in trials; if they get slower the accept is refused
    (rejected_holdout): the change was tuned to the trial workloads. After an
@@ -66,8 +103,7 @@ Loop:
 
 Rules: only files in allow can change. Keep model outputs the same (expect
 defaults to "same"; use expect="any" only for a change meant to alter
-numerics, it cannot be better). Differences inside the noise band are
-"same": a trial is cheap, so test one idea at a time. Between trials the
+numerics, it cannot be better). Test one idea at a time. Between trials the
 engine keeps running the last candidate; that is normal.
 """
 

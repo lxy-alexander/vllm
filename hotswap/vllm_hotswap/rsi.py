@@ -131,6 +131,29 @@ class EvalSpec:
         return cls(**d)
 
 
+#: Files the running engine has already read: a change loads, but changes
+#: nothing until the engine is built again.
+STARTUP_ONLY = ("vllm/config/", "vllm/engine/arg_utils.py", "vllm/envs.py")
+#: Files of the frontend process (the LLM object), which is not reloaded.
+FRONTEND = ("vllm/entrypoints/", "vllm/v1/engine/llm_engine.py",
+            "vllm/v1/engine/async_llm.py", "vllm/v1/engine/input_processor.py",
+            "vllm/v1/engine/output_processor.py", "vllm/v1/engine/core_client.py")
+
+
+def notes_for(files) -> list[str]:
+    """Why some changed files cannot make a difference to the live engine."""
+    out = []
+    for rel in sorted(files):
+        if rel.startswith(STARTUP_ONLY):
+            out.append(f"{rel}: read when the engine is built (configuration, "
+                       "arguments, environment); the running engine keeps what it "
+                       "started with, so this change has no effect here")
+        elif rel.startswith(FRONTEND):
+            out.append(f"{rel}: runs in the frontend process, which is not "
+                       "reloaded; this change has no effect here")
+    return out
+
+
 class CandidateError(ValueError):
     """The candidate cannot be applied (bad diff, path not allowed)."""
 
@@ -190,7 +213,8 @@ class Runtime:
                  allow: list[str] | None = None, deny: list[str] | None = None,
                  journal: str | None = None, reload_options: dict | None = None,
                  restart_on_required: bool = True, confirm: bool = True,
-                 timeout_s: float | None = None, commit: bool = False) -> None:
+                 timeout_s: float | None = None, commit: bool = False,
+                 budget_s: float | None = None, refresh_s: float = 300.0) -> None:
         import vllm
 
         self.model = model
@@ -231,8 +255,11 @@ class Runtime:
                 "difference %.3g between two identical runs): outputs depend on "
                 "batching or timing here, so the correctness gate can fail at "
                 "random; set VLLM_BATCH_INVARIANT=1", self.reference_noise["max_abs"])
+        #: A trial re-measures the baseline first when it is older than this:
+        #: GPU speed drifts by about the noise band within minutes.
+        self.refresh_s = refresh_s
         t = time.perf_counter()
-        self.base_perf = self._measure()
+        self._set_base(self._measure())
         self.timings["baseline_perf_s"] = time.perf_counter() - t
         t = time.perf_counter()
         self.base_holdout = self.start_holdout = self._measure(self._holdout)
@@ -243,7 +270,9 @@ class Runtime:
             self.timings["baseline_perf_s"] + self.timings["holdout_s"]))
         #: When the last call ended: the gap to the next one is the caller's
         #: (the agent's) time.
-        self._last_end = time.time()
+        self._last_end = self._ready = time.time()
+        #: The caller's time budget (seconds from ready), reported back.
+        self.budget_s = budget_s
         logger.info("rsi: ready (startup %.1fs, reference %.1fs, baseline %.1fs), "
                     "reference noise %s", self.timings["startup_s"],
                     self.timings["reference_s"], self.timings["baseline_perf_s"],
@@ -274,6 +303,7 @@ class Runtime:
         gc.collect()
         self._start_engine()
         self.restarts += 1
+        self._base_at = 0.0  # a new process: measure the baseline again
         return time.perf_counter() - t
 
     def _engine_procs(self) -> list:
@@ -537,9 +567,12 @@ class Runtime:
                 self._restore()
             predicted = r.get("predicted_action") or (
                 "restart" if r.get("restart_required") else None)
-            return {"status": r["status"], "predicted_action": predicted,
-                    "modules": r.get("effective", r.get("modules", [])),
-                    "errors": _errors(r), "warnings": r.get("warnings", [])}
+            out = {"status": r["status"], "predicted_action": predicted,
+                   "modules": r.get("effective", r.get("modules", [])),
+                   "errors": _errors(r), "warnings": r.get("warnings", [])}
+            if notes := notes_for(files):
+                out["notes"] = notes
+            return out
 
     def trial(self, candidate: dict, *, expect: str = "same", perf: bool = True,
               label: str | None = None) -> dict:
@@ -559,6 +592,14 @@ class Runtime:
             timings = res["timings"] = {}
             files = self._files_of(candidate)
             res["files"] = sorted(files)
+            if notes := notes_for(files):
+                res["notes"] = notes
+            if perf and time.time() - self._base_at > self.refresh_s:
+                t = time.perf_counter()
+                self._restore()
+                self.reload()
+                self._set_base(self._measure())
+                timings["rebaseline_s"] = round(time.perf_counter() - t, 3)
             self._put(files)
             try:
                 with self._deadline() as fired:
@@ -573,6 +614,9 @@ class Runtime:
                         timings["restart_s"] = round(self._restart_baseline(), 3)
             finally:
                 self._restore()
+                if (res.get("verdict") in ("incorrect", "crashed")
+                        and "restart_s" not in timings):
+                    self._leak_check(res, timings)
                 timings["total_s"] = round(time.perf_counter() - t0, 3)
                 self._ended(res)
             self.trials[tid] = {"files": files, "perf": res.get("perf_raw"),
@@ -641,7 +685,7 @@ class Runtime:
                 t = time.perf_counter()
                 self._restore()
                 self.reload()
-                self.base_perf = self._measure()
+                self._set_base(self._measure())
                 timings["confirm_s"] = round(time.perf_counter() - t, 3)
                 res["perf"] = compare_perf(self.base_perf, raw, self.spec.min_effect)
                 res["perf"]["_overall"]["fresh_baseline"] = True
@@ -655,6 +699,30 @@ class Runtime:
                 timings["restart_s"] = round(self._restart_baseline(), 3)
             else:  # probation rolled the candidate back: the step's traceback
                 self._details(res, r, probation=True)
+
+    def _leak_check(self, res: dict, timings: dict) -> None:
+        """After a candidate that changed the outputs or raised: load the
+        baseline again and check its outputs. A reload restores code, not
+        state the candidate changed at run time (a global library setting,
+        an attribute on a live object); when the baseline no longer matches
+        the reference, the engine restarts so later trials start clean."""
+        t = time.perf_counter()
+        try:
+            clean = (self._alive()
+                     and self.reload().get("status") in ("committed", "noop")
+                     and self._correctness()["pass"])
+        except Exception:
+            clean = False
+        if not clean:
+            res["leaked_state"] = ("the baseline code did not reproduce the reference "
+                                   "after this candidate: the engine was restarted")
+            timings["restart_s"] = round(self._restart(
+                "the candidate left state behind"), 3)
+        timings["leak_check_s"] = round(time.perf_counter() - t, 3)
+
+    def _set_base(self, perf: dict) -> None:
+        self.base_perf = perf
+        self._base_at = time.time()
 
     def _details(self, res: dict, r: dict, probation: bool = False) -> None:
         """The tracebacks of a failed reload (per process), or of the step
@@ -676,9 +744,17 @@ class Runtime:
         now = time.time()
         return {"started": round(now, 3), "idle_s": round(now - self._last_end, 3)}
 
+    def _clock(self) -> dict:
+        elapsed = time.time() - self._ready
+        out = {"elapsed_s": round(elapsed)}
+        if self.budget_s:
+            out["budget_left_s"] = round(self.budget_s - elapsed)
+        return out
+
     def _ended(self, res: dict) -> None:
         self._last_end = time.time()
         res["ended"] = round(self._last_end, 3)
+        res.update(self._clock())
 
     def _restart_baseline(self) -> float:
         self._restore()
@@ -751,7 +827,7 @@ class Runtime:
         for rel in tr["files"]:  # the candidate on disk is the baseline now
             self.baseline.pop(rel, None)
         # measured on exactly this code
-        self.base_perf = tr.get("perf") or self._measure()
+        self._set_base(tr.get("perf") or self._measure())
         out["status"] = "accepted"
 
     def _git(self, *args: str) -> str:
@@ -806,7 +882,9 @@ class Runtime:
                 rows: int = 25) -> dict:
         """Where the time goes in one run of a trial workload (the first by
         default), on the baseline or on a candidate: Python functions in the
-        engine-core process and on the workers, and GPU kernels per worker."""
+        engine-core process and on the workers, GPU kernels per worker, each
+        with the operation and vLLM line that launched it, and the operations
+        ranked by the GPU time of their kernels."""
         with self.lock:
             names = [w["name"] for w, _ in self._workloads]
             name = workload or names[0]
@@ -825,6 +903,9 @@ class Runtime:
                         self._details(out, r)
                     else:
                         self._run(w, reqs)  # warm up
+                        # the same run without the profilers (cProfile slows
+                        # Python down about 2x, so wall_s overstates the CPU)
+                        out["unprofiled_s"] = round(self._run(w, reqs), 4)
                         self._utility("hotswap_profile", "start", rows)
                         try:
                             out["wall_s"] = round(self._run(w, reqs), 4)
@@ -832,6 +913,7 @@ class Runtime:
                             prof = self._utility("hotswap_profile", "stop", rows)
                         out["engine"] = prof.get("engine")
                         out["workers"] = prof.get("workers")
+                        self._attribute(w, reqs, out["workers"] or [], rows)
                 if fired.is_set():
                     out["error"] = f"no result after {self.timeout_s:.0f}s"
             except Exception as e:
@@ -843,13 +925,33 @@ class Runtime:
                 self._ended(out)
             return out
 
+    def _attribute(self, w: dict, reqs: list, workers: list, rows: int) -> None:
+        """Run the workload once more, eagerly, recording which operation and
+        vLLM line launched each kernel; label the timed kernels with it."""
+        self._utility("hotswap_profile", "attrib_start", rows)
+        try:
+            # a slice of it: with a stack per operation, a whole run records so
+            # many host events that the profiler drops every GPU kernel (256
+            # requests: 530k events, no kernels). Larger batches may pick other
+            # kernels than this slice: those stay unattributed
+            self._run(w, [(p, min(n, 4)) for p, n in reqs[:64]])
+        finally:
+            att = self._utility("hotswap_profile", "attrib_stop", rows)
+        for wk, at in zip(workers, att.get("workers") or []):
+            if not isinstance(wk, dict) or not isinstance(at, dict) or not at.get("ok"):
+                continue
+            wk["ops"] = at["ops"]
+            for k in wk.get("kernels", []):
+                if src := at["launched_by"].get(k["name"]):
+                    k["launched_by"] = src
+
     def rebaseline(self) -> dict:
         """Measure the baseline speed again (GPU clocks drift): goes back to
         the baseline code first."""
         with self.lock:
             self._restore()
             r = self.reload()
-            self.base_perf = self._measure()
+            self._set_base(self._measure())
             if self._holdout:
                 self.base_holdout = self._measure(self._holdout)
             return {"reload": r.get("status"),
@@ -860,7 +962,9 @@ class Runtime:
     def status(self) -> dict:
         return {"model": self.model, "root": self.root, "allow": self.allow,
                 "deny": self.deny, "restarts": self.restarts, "commit": self.head,
+                **self._clock(),
                 "timeout_s": round(self.timeout_s, 1),
+                "baseline_age_s": round(time.time() - self._base_at),
                 "workloads": [w["name"] for w, _ in self._workloads],
                 "timings": {k: round(v, 3) for k, v in self.timings.items()},
                 "reference_noise": self.reference_noise,
@@ -979,6 +1083,11 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--timeout", type=float, help="seconds per trial (default: "
                     "from the startup time)")
+    ap.add_argument("--budget", type=float,
+                    help="the caller's time budget in seconds: results report what is left")
+    ap.add_argument("--refresh", type=float, default=300.0,
+                    help="re-measure the baseline before a trial when it is older "
+                    "than this many seconds")
     ap.add_argument("--commit", action="store_true",
                     help="commit accepted trials (the source root is a git repo)")
     a = ap.parse_args(argv)
@@ -992,7 +1101,8 @@ def main(argv: list[str] | None = None) -> None:
     # stopping the server puts the baseline sources back (serve's finally)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     rt = Runtime(a.model, json.loads(a.llm), json.loads(ev), allow=a.allow,
-                 deny=a.deny, journal=a.journal, timeout_s=a.timeout, commit=a.commit)
+                 deny=a.deny, journal=a.journal, timeout_s=a.timeout, commit=a.commit,
+                 budget_s=a.budget, refresh_s=a.refresh)
     serve(rt, a.host, a.port)
 
 
