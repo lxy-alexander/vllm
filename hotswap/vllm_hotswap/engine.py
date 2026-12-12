@@ -218,6 +218,8 @@ def run(core: Any, opts_dict: dict | None) -> dict:
 
     if _HELD:
         return done("rejected", errors=[f"reload {list(_HELD)} awaits hot_reload_decide"])
+    if _FROZEN:
+        return done("rejected", frozen=True, errors=[f"{_FROZEN}: restart"])
     probation.settle_pending()
     timeout = opts.timeout
     od = dict(opts_dict or {})
@@ -230,16 +232,21 @@ def run(core: Any, opts_dict: dict | None) -> dict:
     def abort() -> None:
         """Roll back everywhere, then check every process runs the code objects
         it ran before (live_fp) and that no GPU memory was left behind."""
+        global _FROZEN
         out = report["phases"]["abort"] = _abort_all(core, txn_id, timeout)
         stale = {r["role"]: r["not_restored"] for r in out if r.get("not_restored")}
         residual = {r["role"]: r["hbm_delta"] for r in out if "hbm_delta" in r}
-        report["rollback_clean"] = not stale and all(
+        report["rollback_clean"] = not stale and all(r.get("ok") for r in out) and all(
             abs(d) < _HBM_SLACK for d in residual.values())
         report["not_restored"] = stale
         report["hbm_residual_bytes"] = residual
         if not report["rollback_clean"]:
+            # what runs now is neither version: refuse further reloads
+            _FROZEN = (f"reload {txn_id} did not roll back cleanly (code not "
+                       f"restored {stale}, GPU memory {residual})")
             logger.error("hot_reload %s: rollback left a residue: code not restored "
-                         "%s, GPU memory %s", txn_id, stale, residual)
+                         "%s, GPU memory %s; further reloads are refused until a "
+                         "restart", txn_id, stale, residual)
 
     for attempt in range(2):
         prep = [_engine_phase(core, txn_id, "prepare", od)] + _rpc(
@@ -431,6 +438,8 @@ def _finish(core, txn_id, opts, report, timeout, done, abort) -> dict:
 
 
 _commits = 0
+#: Set when a rollback left a residue (fail closed: no more reloads).
+_FROZEN: str | None = None
 _last_code_id: dict = {}
 #: The reloads that went live, latest last: code_id, parent code_id, action,
 #: when it went live and how it ended (probation, settled, rolled_back). A
@@ -566,7 +575,7 @@ def hotswap_scan(self: Any, options: dict | None = None) -> list[str]:
 def hotswap_state(self: Any) -> dict:
     """EngineCore utility: how many reloads were committed, and the code each
     process runs since the last one (for asynchronous cold verification)."""
-    return {"commits": _commits, "code_id": _last_code_id,
+    return {"commits": _commits, "code_id": _last_code_id, "frozen": _FROZEN,
             "probation_pending": list(probation.PENDING),
             "probation_rollbacks": probation.rollbacks,
             "last_probation_failure": probation.last_failure,

@@ -28,6 +28,14 @@ SCHED = "vllm/v1/core/sched/scheduler.py"
 FWD_OLD = "        return hidden_states\n\n    def compute_logits(\n"
 LOGITS_OLD = "        logits = self.logits_processor(self.lm_head, hidden_states)\n"
 SCHED_OLD = "    def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:\n"
+# with PP, an early stage returns IntermediateTensors: scale tensors only
+MUL1 = ("        hidden_states = hidden_states * 1 if isinstance(hidden_states, "
+        "torch.Tensor) else hidden_states\n")
+
+
+def scaled(f):
+    return FWD_OLD.replace("return hidden_states", f"return hidden_states * {f} if "
+                           "isinstance(hidden_states, torch.Tensor) else hidden_states")
 
 
 def text(rel):
@@ -55,6 +63,7 @@ def main():
         kw["enforce_eager"] = True
     elif MODE == "graph":
         kw["compilation_config"] = {"mode": 0, "cudagraph_mode": "FULL_DECODE_ONLY"}
+    kw.update(json.loads(os.environ.get("HOTSWAP_TEST_KW", "{}")))
     before = digest()
     journal = os.path.join(os.environ.get("TMPDIR", "/tmp"), f"rsi_{MODE}.jsonl")
     if os.path.exists(journal):
@@ -68,27 +77,27 @@ def main():
     try:
         # cost preview: a forward change in graph mode needs a recapture
         prev = rt.preview({"files": {QWEN3: edit(
-            QWEN3, FWD_OLD, "        hidden_states = hidden_states * 1\n" + FWD_OLD)}})
+            QWEN3, FWD_OLD, MUL1 + FWD_OLD)}})
         out["preview"] = prev
         checks["preview"] = prev["status"] == "dry_run" and prev["predicted_action"] == {
             "eager": "python", "graph": "graphs", "compile": "compile"}[MODE]
         checks["preview_restored"] = digest() == before
 
         # 1. numerics-preserving change (as a diff): same
-        same = edit(QWEN3, FWD_OLD, "        hidden_states = hidden_states * 1\n" + FWD_OLD)
+        same = edit(QWEN3, FWD_OLD, MUL1 + FWD_OLD)
         r1 = rt.trial({"diff": diff(QWEN3, same)}, label="noop-mul")
         out["same"] = r1
         # two compiles of the same code may pick different kernels (Inductor
         # benchmarks them): exact only without torch.compile
-        exact = lambda r: r["correctness"]["max_abs"] == 0.0 or (  # noqa: E731
-            MODE == "compile" and r["correctness"]["pass"])
+        exact = lambda r: "correctness" in r and (  # noqa: E731
+            r["correctness"]["max_abs"] == 0.0
+            or (MODE == "compile" and r["correctness"]["pass"]))
         checks["same"] = r1["verdict"] == "same" and exact(r1)
         checks["restored_after_trial"] = digest() == before
 
         # 2. wrong numerics: incorrect (no perf run)
         r2 = rt.trial({"files": {QWEN3: edit(
-            QWEN3, FWD_OLD, FWD_OLD.replace("return hidden_states",
-                                            "return hidden_states * 0.5"))}},
+            QWEN3, FWD_OLD, scaled(0.5))}},
                       label="halve")
         out["incorrect"] = r2
         checks["incorrect"] = r2["verdict"] == "incorrect" and "perf" not in r2
@@ -102,10 +111,11 @@ def main():
             out["reused_apply_s"] = r3["timings"]["apply_s"]
 
         # 4. slower scheduler: worse
-        slow = edit(SCHED, SCHED_OLD, SCHED_OLD + "        import time; time.sleep(0.003)\n")
+        slow = edit(SCHED, SCHED_OLD, SCHED_OLD + "        import time; time.sleep(0.03)\n")
         r4 = rt.trial({"files": {SCHED: slow}}, label="sleep")
         out["slower"] = r4
-        # (sleeping in schedule() also batches prefills together: "mixed")
+        # (sleeping in schedule() also batches prefills together: "mixed";
+        # long enough not to hide behind a PP pipeline)
         checks["slower"] = (r4["verdict"] in ("worse", "mixed") and r4["correctness"]["pass"]
                             and r4["perf"]["decode"]["verdict"] == "slower")
 
@@ -118,8 +128,7 @@ def main():
 
         # 6. numerics may change on purpose: not gated
         r6 = rt.trial({"files": {QWEN3: edit(
-            QWEN3, FWD_OLD, FWD_OLD.replace("return hidden_states",
-                                            "return hidden_states * 0.8"))}},
+            QWEN3, FWD_OLD, scaled(0.8))}},
                       expect="any", perf=False, label="any")
         checks["expect_any"] = r6["verdict"] == "unmeasured" and not r6["correctness"]["pass"]
 
@@ -145,7 +154,18 @@ def main():
         checks["after_accept"] = r9["correctness"]["pass"] and text(QWEN3) == same
         out["journal_lines"] = sum(1 for _ in open(journal))
         checks["journal"] = out["journal_lines"] == 9
-        rs = [r1, r2, r3, r4, r5, r6, r8, r9]
+        # 8b. a faster candidate: accept the slow scheduler as the baseline,
+        # then the original one is "better", confirmed on a fresh baseline
+        orig_sched = text(SCHED)
+        rs_ = rt.trial({"files": {SCHED: slow}}, label="slow-base")
+        rt.accept(rs_["id"])
+        rb = rt.trial({"files": {SCHED: orig_sched}}, label="faster")
+        out["faster"] = rb
+        checks["better_confirmed"] = (rb["verdict"] == "better" and "confirm_s" in rb["timings"]
+                                      and rb["perf"]["_overall"].get("fresh_baseline"))
+        rt.accept(rb["id"])
+        checks["baseline_back"] = text(SCHED) == orig_sched
+        rs = [r1, r2, r3, r4, r5, r6, r8, r9, rb]
         if MODE == "eager":
             # 9. the process dies: crashed, the engine restarts on the baseline
             die = edit(QWEN3, LOGITS_OLD, LOGITS_OLD + (
@@ -164,6 +184,22 @@ def main():
             checks["process_exit_eval"] = (r12["verdict"] == "crashed" and rt.restarts == 2
                                            and ok2["correctness"]["pass"])
             rs += [r12, ok2]
+            # 9b. a rollback that leaves a residue (fault in abort) freezes
+            #     reloads; the next trial restarts the engine
+            always = edit(QWEN3, FWD_OLD, "        raise RuntimeError('always')\n" + FWD_OLD)
+            rt._put({QWEN3: always})
+            dirty = rt.reload(fault="abort")
+            rt._restore()
+            refused = rt.reload()
+            r13 = rt.trial({"files": {SCHED: slow}}, perf=False, label="after-frozen")
+            out["fail_closed"] = {"dirty": dirty.get("rollback_clean"),
+                                  "refused": refused.get("errors"), "trial": r13}
+            checks["fail_closed"] = (dirty["status"] == "rolled_back"
+                                     and dirty["rollback_clean"] is False
+                                     and refused.get("frozen") is True
+                                     and r13["reload"].get("action") == "restart"
+                                     and r13["correctness"]["pass"] and rt.restarts == 3)
+            rs.append(r13)
             # 10. needs a restart (__init__ of a live non-model object)
             init = edit(SCHED, "        self.vllm_config = vllm_config\n",
                         "        self.vllm_config = vllm_config\n        self._x = 1\n")
@@ -180,7 +216,7 @@ def main():
             src = text(rel)
             if hashlib.sha256(src.encode()).hexdigest() != before[rel]:
                 open(os.path.join(ROOT, rel), "w").write(
-                    src.replace("        hidden_states = hidden_states * 1\n", ""))
+                    src.replace(MUL1, ""))
     checks["sources_back"] = digest() == before
     out["checks"] = checks
     out["all_ok"] = all(checks.values())

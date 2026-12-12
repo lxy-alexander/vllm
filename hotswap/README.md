@@ -100,9 +100,10 @@ expect="any" 表示这次改动本来就会改变数值（例如换采样算法�
 限制：
 
 - 只覆盖引擎进程和 worker 里的代码。前端进程（LLM 对象所在的进程）里的代码，例如输入预处理、输出处理，不会被热更新；改这些要重启。
+- 正确性检查的前提是参考输出能复现。启动时会把参考连算两遍，结果写在 status 的 reference_noise 里；不为 0 时会打警告。在 4 张 RTX A5000（PCIe）上实测：单卡时贪心输出取决于批次组成（同一条 prompt 单独跑和三条一起跑，第 12 个 token 就不同）；TP=2 时同一批输入连跑 6 次出现 2 种结果，关掉 custom all-reduce 也一样；PP=2 时参考两遍的 logprob 最大差 0.117，超过默认容差。设置 VLLM_BATCH_INVARIANT=1 后，TP=2 连跑 6 次完全一致。这类硬件上做 RSI 请打开它（速度会变慢，但候选和基线在同一条件下比较）。
 - 评估是在一个引擎上串行跑的，不能同时试多个候选。
 - 正确性检查只覆盖贪心解码下的这些 prompt；采样、结构化输出、多模态等路径要自己加 prompt 或负载。
-- torch.compile 模式下，同一份代码在同一进程里编译过一次后会被记住（按被追踪文件的代码指纹，最多 4 个版本，只用于单卡引擎），换回来时只需要重录图。但每个新版本仍要编译一次，单次试验 7 到 10 s（0.6B）。频繁改模型代码时建议用 eager 或 CUDA Graph（-O0）模式做试验，最后再在编译模式下确认。
+- torch.compile 模式下，同一份代码在同一进程里编译过一次后会被记住（按被追踪文件的代码指纹，最多 4 个版本；多卡时所有 rank 都有才复用），换回来时只需要重录图。但每个新版本仍要编译一次，单次试验 7 到 10 s（0.6B）。频繁改模型代码时建议用 eager 或 CUDA Graph（-O0）模式做试验，最后再在编译模式下确认。
 
 RSI 用不到的部分：自动模式（VLLM_HOTSWAP_AUTO）、DP 两阶段提交、通信轨迹预演和 finalize 看门狗（多卡）、supervisor 和版本库、后台编译、verify 的 dummy 输入检查。它们是给"一边服务一边改代码"准备的，默认都不打开或在单卡试验里不起作用，试验运行时不依赖它们。
 
@@ -264,6 +265,7 @@ traced 这一类的文件列表来自 Dynamo 本身。vLLM 算完编译缓存的
 
 - code_id：每个进程把已经提交的模块按"文件路径 + 源码哈希"做哈希。提交后报告里有每个进程的 code_id，worker 之间不一致时打 ERROR 日志。
 - rollback_clean：回滚后逐个比较被改模块里每个函数、类、Triton 内核当前实际在跑的代码（code 对象的字节码、常量、名字、行号表；Triton 用源码），和 prepare 时记下的是否相同；再比较每张卡的 torch.cuda.memory_allocated() 和事务开始前的差值（容差 16 MiB）。没恢复的对象列在 not_restored 里，显存差值在 hbm_residual_bytes 里，不干净时打 ERROR 日志。注意这里不能用 marshal.dumps 做哈希：它的输出受引用计数影响，同一个 code 对象在录图前后会得到不同结果，最初的实现因此误报过。
+- 回滚不干净就冻结：只要有一个进程回滚失败或 rollback_clean 为假，之后的 /hot_reload 一律返回 rejected、frozen=true，不再在半恢复的状态上叠加改动，只能重启。RSI 运行时遇到 frozen 会直接重启引擎，再接着跑这次试验。
 
 分布式一致性的检查。哪些代码会触发通信、各 rank 会不会走到同一条通信路径，有些看源码就能知道，有些（例如 if hidden_size > 4096: all_reduce(x) 里各 rank 的 hidden_size 是否一致）只有运行时才知道。所以每次热更新都由引擎自己做下面这些检查，结果写进报告：
 
@@ -468,6 +470,22 @@ tests/e2e_rsi.py {eager,graph,compile}、tests/e2e_rsi_http.py，全部通过。
 - 连续 30 次试验（CUDA Graph）：显存不变，每次耗时不增长。修复前改调度器的试验每次多 0.05 s：闭包扫描记住的旧代码对象只增不减。
 - 引擎进程退出时，vLLM 的同步客户端只标记 engine_dead，正在等待的 LLM.generate 和 call_utility 会一直卡住（上游问题）。插件里起一个线程，发现引擎死掉就往输出队列里放 EngineDeadError，并让等待中的 utility 调用失败。
 - 在同一个进程里重启引擎约 8.5 s（不用重新 import vllm），比从头启动的 23 s 快。
+- 回滚不干净（测试里在 abort 阶段注入故障）之后，下一次 reload 被拒绝并标记 frozen，下一次试验自动重启引擎，正确性通过。
+
+### 2026-12-12 多卡（ghpc000，4 张 RTX A5000，Qwen3-0.6B，VLLM_BATCH_INVARIANT=1）
+
+| 配置 | 通过的测试 |
+|---|---|
+| TP=1 | e2e_llm eager |
+| TP=2 | e2e_llm eager / graph / compile，e2e_rsi graph / compile，e2e_kernel graph |
+| PP=2 | e2e_llm eager / graph / compile，e2e_rsi eager / graph / compile |
+| DP=2（单节点） | e2e_dp eager / graph |
+| TP=4 | e2e_llm eager / graph，e2e_rsi graph |
+| TP=2×PP=2 | e2e_llm eager / graph |
+
+- 多卡下编译版本的复用：每个 rank 先查自己的缓存，再用 world 组做一次 MIN all_reduce，所有 rank 都有才复用，否则一起重新编译。TP=2 换回编译过的版本 5.5 s，重新编译 13–16 s。DP>1 时不复用（MoE 的各引擎 forward 是联动的，不能各自决定）。
+- PP=2 时 forward 前面的 stage 返回 IntermediateTensors，测试里的改动只对 Tensor 生效。PP 流水线会掩盖调度器里的短 sleep，测试用 30 ms。
+- 同时跑两组测速会互相抢 CPU，出现假的"变慢"。测速类测试要单独跑。
 
 ## 限制
 

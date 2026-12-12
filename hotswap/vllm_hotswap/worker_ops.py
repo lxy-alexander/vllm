@@ -870,13 +870,20 @@ def _remember_compiled(key: str | None, state: dict) -> None:
 
 
 def _reuse_compiled(runner: Any, mods: list[Any], t: _txn.Transaction) -> bool:
-    # one GPU only: ranks reusing and ranks compiling would run different
-    # collectives
-    if runner.vllm_config.parallel_config.world_size > 1:
-        return False
     key = _compile_key(runner)
     state = _COMPILED.get(key)
-    if state is None or [m for m, _ in state["modules"]] != mods:
+    hit = state is not None and [m for m, _ in state["modules"]] == mods
+    if runner.vllm_config.parallel_config.data_parallel_size > 1:
+        return False  # (MoE) engines would decide apart, their forwards are joint
+    if runner.vllm_config.parallel_config.world_size > 1:
+        # all ranks reuse or all compile: the two run different collectives
+        import torch.distributed as dist
+        from vllm.distributed.parallel_state import get_world_group
+
+        flag = torch.tensor([int(hit)])
+        dist.all_reduce(flag, op=dist.ReduceOp.MIN, group=get_world_group().cpu_group)
+        hit = bool(flag.item())
+    if not hit:
         return False
     _restore_compiled(state)
     t.extra["compile_reused"] = key

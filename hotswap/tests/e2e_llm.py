@@ -59,6 +59,10 @@ def edited(path, old, new):
         open(path, "w").write(src)
 
 
+def gen1(llm, prompt):
+    return llm.generate([prompt], SP, use_tqdm=False)[0].outputs[0].token_ids
+
+
 def gen(llm):
     outs = llm.generate(PROMPTS, SP, use_tqdm=False)
     return [o.outputs[0].token_ids for o in outs]
@@ -75,6 +79,7 @@ def main():
     # e.g. '{"tensor_parallel_size": 2, "nnodes": 2, "node_rank": 0, ...}'
     kwargs.update(json.loads(os.environ.get("HOTSWAP_TEST_KW", "{}")))
     tp = kwargs.get("tensor_parallel_size", 1)
+    world = tp * kwargs.get("pipeline_parallel_size", 1)
     t = time.perf_counter()
     llm = LLM(MODEL, **kwargs)
     startup = time.perf_counter() - t
@@ -127,12 +132,12 @@ def main():
            sample=llm.get_tokenizer().decode(out[0][:8]),
            recompile_s=[f.get("timings", {}).get("recompile_s")
                         for f in r["phases"].get("finalize", [])])
-    if tp > 1:
+    if world > 1:
         # Every worker rank must have detected and staged the same change.
         mod = "vllm.model_executor.models.qwen3"
         prep = [x for x in r["phases"]["prepare"] if x["role"].startswith("worker")]
         hashes = {x["role"]: x.get("modules", {}).get(mod) for x in prep}
-        record("all_ranks_staged", len(prep) == tp and None not in hashes.values()
+        record("all_ranks_staged", len(prep) == world and None not in hashes.values()
                and len(set(hashes.values())) == 1, hashes=hashes,
                restaged=r.get("restaged"))
     r = reload()
@@ -215,6 +220,10 @@ def main():
         # schedule() raises on its first call, after the transaction was
         # reported committed: every process rolls back, workers included.
         fails = state()["probation_rollbacks"]
+        # the recovery reschedules the requests, possibly in other batches:
+        # where greedy output depends on the batch (e.g. A5000), a prompt run
+        # alone is as valid a reference as the three together
+        solo = [gen1(llm, p) for p in PROMPTS]
         with edited(QWEN3, FWD_OLD, FWD_OLD.replace("return hidden_states",
                                                     ZERO)), \
              edited(SCHEDULER, SCHED_OLD, SCHED_OLD + "        raise RuntimeError('boom')\n"):
@@ -222,8 +231,8 @@ def main():
             out = gen(llm)
             after = state()
         record("first_step_failure_rolls_back_all", r["status"] == "committed"
-               and after["probation_rollbacks"] == fails + 1 and out == base, r,
-               state=after)
+               and after["probation_rollbacks"] == fails + 1
+               and all(o in (b, a) for o, b, a in zip(out, base, solo)), r, state=after)
         r = reload()  # files restored: the live code already is the old code
         record("after_first_step_rollback_noop", r["status"] == "noop"
                and gen(llm) == base, r)

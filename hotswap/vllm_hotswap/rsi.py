@@ -167,7 +167,7 @@ class Runtime:
                  eval_spec: dict | EvalSpec | None = None,
                  allow: list[str] | None = None, deny: list[str] | None = None,
                  journal: str | None = None, reload_options: dict | None = None,
-                 restart_on_required: bool = True) -> None:
+                 restart_on_required: bool = True, confirm: bool = True) -> None:
         import vllm
 
         self.model = model
@@ -180,6 +180,8 @@ class Runtime:
         self.journal_path = journal
         self.reload_options = {**TRIAL_RELOAD, **(reload_options or {})}
         self.restart_on_required = restart_on_required
+        #: Re-measure the baseline before reporting "better" (speed drifts)
+        self.confirm = confirm
         self.lock = threading.Lock()
         #: path relative to root -> baseline text, for every file a trial touched
         self.baseline: dict[str, str] = {}
@@ -196,6 +198,12 @@ class Runtime:
         again = self._teacher_forced()
         self.reference_noise = self._compare_logprobs(self.reference, again)
         self.timings["reference_s"] = time.perf_counter() - t
+        if self.reference_noise["max_abs"] > 0:
+            logger.warning(
+                "rsi: the reference does not reproduce itself (max logprob "
+                "difference %.3g between two identical runs): outputs depend on "
+                "batching or timing here, so the correctness gate can fail at "
+                "random; set VLLM_BATCH_INVARIANT=1", self.reference_noise["max_abs"])
         t = time.perf_counter()
         self.base_perf = self._measure()
         self.timings["baseline_perf_s"] = time.perf_counter() - t
@@ -494,7 +502,10 @@ class Runtime:
         if any(x.get("compile_reused") for x in r.get("phases", {}).get("finalize", [])):
             res["reload"]["compile_reused"] = True
         status = r.get("status")
-        if r.get("restart_required") and self.restart_on_required:
+        if r.get("frozen"):  # an earlier rollback was not clean
+            timings["restart_s"] = round(self._restart("reloads are frozen"), 3)
+            res["reload"]["action"] = "restart"
+        elif r.get("restart_required") and self.restart_on_required:
             timings["restart_s"] = round(self._restart("the candidate needs a restart"), 3)
             res["reload"]["action"] = "restart"
         elif status == "failed" or not self._alive():
@@ -517,6 +528,15 @@ class Runtime:
                 res["perf_raw"] = raw
                 res["perf"] = compare_perf(self.base_perf, raw, self.spec.min_effect)
             res["verdict"] = verdict(gate, res.get("perf"))
+            if res["verdict"] == "better" and self.confirm:
+                t = time.perf_counter()
+                self._restore()
+                self.reload()
+                self.base_perf = self._measure()
+                timings["confirm_s"] = round(time.perf_counter() - t, 3)
+                res["perf"] = compare_perf(self.base_perf, raw, self.spec.min_effect)
+                res["perf"]["_overall"]["fresh_baseline"] = True
+                res["verdict"] = verdict(gate, res["perf"])
         except Exception as e:
             res["error"] = f"{type(e).__name__}: {e}"[:2000]
             res["verdict"] = "crashed"
@@ -552,10 +572,8 @@ class Runtime:
                    "event": "accept", "apply_s": round(time.perf_counter() - t, 3)}
             if r.get("status") not in ("committed", "noop"):
                 out["errors"] = _errors(r)
-            if tr.get("perf") and r.get("status") == "noop":
-                self.base_perf = tr["perf"]  # measured on exactly this code
-            else:
-                self.base_perf = self._measure()
+            # measured on exactly this code
+            self.base_perf = tr.get("perf") or self._measure()
             if cold:
                 out["cold"] = self._cold_check()
             self._journal(out)
