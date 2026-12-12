@@ -1022,3 +1022,23 @@ def _free_memory() -> None:
     if frozen:
         gc.freeze()
     torch.accelerator.empty_cache()
+
+
+#: The last exception a worker RPC raised in this process: the executor sends
+#: only its message to the engine, the agent needs where it was raised.
+_LAST_ERROR: dict | None = None
+
+
+def note_error(e: BaseException) -> None:
+    import traceback
+
+    global _LAST_ERROR
+    tb = "".join(traceback.format_tb(e.__traceback__))
+    _LAST_ERROR = {"time": time.time(), "rank": os.environ.get("RANK"),
+                   "traceback": f"{tb}{type(e).__name__}: {e}"[-8000:]}
+
+
+def last_error(worker: Any, since: float) -> dict | None:
+    if _LAST_ERROR is None or _LAST_ERROR["time"] < since:
+        return None
+    return {**_LAST_ERROR, "rank": getattr(worker, "rank", _LAST_ERROR["rank"])}

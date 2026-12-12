@@ -41,7 +41,9 @@ def main():
                                         f"a/{QWEN3}", f"b/{QWEN3}"))
     journal = os.path.join(os.environ.get("TMPDIR", "/tmp"), "rsi_http.jsonl")
     ev = {"repeats": 2, "workloads": [
-        {"name": "decode", "num_prompts": 16, "input_len": 32, "output_len": 32}]}
+        {"name": "decode", "num_prompts": 16, "input_len": 32, "output_len": 32}],
+          "holdout": [{"name": "h", "num_prompts": 16, "input_len": [16, 256],
+                       "output_len": [8, 32]}]}
     proc = subprocess.Popen(
         [sys.executable, "-m", "vllm_hotswap.rsi", "--model", "Qwen/Qwen3-0.6B",
          "--llm", json.dumps({"enforce_eager": True, "gpu_memory_utilization": 0.3,
@@ -66,7 +68,7 @@ def main():
         code, bad = call("/trial", {"files": {"vllm_hotswap/rsi.py": ""}})
         checks["denied"] = code == 400 and "not in allow" in bad["error"]
         code, acc = call("/accept", {"id": tr["id"]})
-        checks["accept"] = code == 200 and acc["status"] == "noop"
+        checks["accept"] = code == 200 and acc["status"] == "accepted"
         checks["accepted_on_disk"] = open(os.path.join(ROOT, QWEN3)).read() == new
     finally:
         os.killpg(proc.pid, signal.SIGTERM)

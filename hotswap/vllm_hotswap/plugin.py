@@ -30,6 +30,9 @@ def _install_engine(mod) -> None:
     mod.EngineCore.hot_reload_decide = hot_reload_decide
     mod.EngineCore.hotswap_state = hotswap_state
     mod.EngineCore.hotswap_scan = hotswap_scan
+    from .profiling import hotswap_profile
+
+    mod.EngineCore.hotswap_profile = hotswap_profile
     # the engine-core busy loop (EngineCoreProc; the DP subclass calls super())
     handle = mod.EngineCoreProc._handle_client_request
     if not getattr(handle, "_hotswap", False):
@@ -72,9 +75,30 @@ def _install_backend(mod) -> None:
     cls.__call__ = __call__
 
 
+def _install_worker_proc(mod) -> None:
+    """Keep the traceback of an exception a worker RPC raised (the executor
+    sends the engine only its message)."""
+    cls = mod.WorkerProc
+    if getattr(cls.handle_output, "_hotswap", False):
+        return
+    original = cls.handle_output
+
+    @functools.wraps(original)
+    def handle_output(self, output):
+        if isinstance(output, BaseException):
+            from .worker_ops import note_error
+
+            note_error(output)
+        return original(self, output)
+
+    handle_output._hotswap = True
+    cls.handle_output = handle_output
+
+
 _HOOKS: dict[str, Callable] = {
     "vllm.v1.engine.core": _install_engine,
     "vllm.compilation.backends": _install_backend,
+    "vllm.v1.executor.multiproc_executor": _install_worker_proc,
 }
 
 

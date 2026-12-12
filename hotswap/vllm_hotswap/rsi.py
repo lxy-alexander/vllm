@@ -30,10 +30,18 @@ Edits are confined to `allow` (globs relative to the source root, the
 directory holding the `vllm` package) minus `deny`: the evaluation and this
 package cannot be edited by a candidate.
 
-Every trial is appended to the journal (JSON lines).
+Accepting measures holdout workloads (other shapes, never shown per trial)
+and refuses a change that makes them slower; with `commit` the accepted
+change is committed to the source repository. `profile` tells where the
+time goes (Python functions per process, GPU kernels per worker).
+
+Every trial and accept is appended to the journal (JSON lines), with when it
+started and ended and the idle time before it (the caller's time).
 
 A candidate that crashes the engine (or needs a restart to apply) costs a
-restart: the engine is recreated on the code on disk.
+restart: the engine is recreated on the code on disk. A trial that does not
+finish within `timeout_s` (a loop, a deadlock) has its engine killed and
+restarted: verdict "timeout".
 
     python -m vllm_hotswap.rsi --model Qwen/Qwen3-0.6B --port 8765
     curl -X POST localhost:8765/trial -d '{"diff": "..."}'
@@ -41,6 +49,7 @@ restart: the engine is recreated on the code on disk.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import fnmatch
 import json
@@ -75,6 +84,16 @@ DEFAULT_WORKLOADS = [
     {"name": "prefill", "num_prompts": 64, "input_len": 1024, "output_len": 1},
 ]
 
+#: Measured only when a trial is accepted, never shown per trial: other
+#: request shapes (lengths drawn per request from [lo, hi]) and other tokens,
+#: so an optimization tuned to the trial workloads shows up here.
+DEFAULT_HOLDOUT = [
+    {"name": "holdout_mixed", "num_prompts": 48, "input_len": [16, 1536],
+     "output_len": [16, 256]},
+    {"name": "holdout_chat", "num_prompts": 96, "input_len": [128, 512],
+     "output_len": [32, 128]},
+]
+
 #: Reload options for trials: no background compile (the engine is idle
 #: between trials, so the total time counts, not the pause), and a probation
 #: that lasts until the next reload, so a step raising during the evaluation
@@ -95,6 +114,9 @@ class EvalSpec:
     max_flips: int = 0
     workloads: list[dict] = dataclasses.field(
         default_factory=lambda: [dict(w) for w in DEFAULT_WORKLOADS])
+    #: Accept refuses a trial whose holdout time gets worse ([] disables).
+    holdout: list[dict] = dataclasses.field(
+        default_factory=lambda: [dict(w) for w in DEFAULT_HOLDOUT])
     repeats: int = 5
     warmup: int = 1
     #: Smallest relative change in time that counts (below it: "same").
@@ -167,7 +189,8 @@ class Runtime:
                  eval_spec: dict | EvalSpec | None = None,
                  allow: list[str] | None = None, deny: list[str] | None = None,
                  journal: str | None = None, reload_options: dict | None = None,
-                 restart_on_required: bool = True, confirm: bool = True) -> None:
+                 restart_on_required: bool = True, confirm: bool = True,
+                 timeout_s: float | None = None, commit: bool = False) -> None:
         import vllm
 
         self.model = model
@@ -189,6 +212,10 @@ class Runtime:
         self.trials: dict[str, dict] = {}
         self.restarts = 0
         self.timings: dict[str, float] = {}
+        #: Commit accepted trials to the git repository at the source root.
+        self.commit = commit
+        self.head = self._git_head() if commit else None
+        self._timer: threading.Timer | None = None
         t = time.perf_counter()
         self._start_engine()
         self.timings["startup_s"] = time.perf_counter() - t
@@ -207,6 +234,16 @@ class Runtime:
         t = time.perf_counter()
         self.base_perf = self._measure()
         self.timings["baseline_perf_s"] = time.perf_counter() - t
+        t = time.perf_counter()
+        self.base_holdout = self.start_holdout = self._measure(self._holdout)
+        self.timings["holdout_s"] = time.perf_counter() - t
+        #: A trial (or accept, profile) taking longer is killed: the engine
+        #: restarts on the baseline. Default: generous against startup.
+        self.timeout_s = timeout_s or max(300.0, 3 * self.timings["startup_s"] + 10 * (
+            self.timings["baseline_perf_s"] + self.timings["holdout_s"]))
+        #: When the last call ended: the gap to the next one is the caller's
+        #: (the agent's) time.
+        self._last_end = time.time()
         logger.info("rsi: ready (startup %.1fs, reference %.1fs, baseline %.1fs), "
                     "reference noise %s", self.timings["startup_s"],
                     self.timings["reference_s"], self.timings["baseline_perf_s"],
@@ -225,6 +262,7 @@ class Runtime:
     def _restart(self, why: str) -> float:
         """Recreate the engine on the code on disk."""
         logger.warning("rsi: restarting the engine: %s", why)
+        self._disarm()  # the restart itself is not the candidate's time
         t = time.perf_counter()
         try:
             self.llm.llm_engine.engine_core.shutdown()
@@ -237,6 +275,64 @@ class Runtime:
         self._start_engine()
         self.restarts += 1
         return time.perf_counter() - t
+
+    def _engine_procs(self) -> list:
+        res = getattr(self.llm.llm_engine.engine_core, "resources", None)
+        return list(getattr(getattr(res, "engine_manager", None), "processes", []))
+
+    def _exit_codes(self) -> list:
+        return [p.exitcode for p in self._engine_procs() if p.exitcode is not None]
+
+    def _kill_engine(self) -> None:
+        """Kill the engine-core processes and their workers. Threads waiting
+        on the engine then raise EngineDeadError (watch_engine_death)."""
+        import psutil
+
+        procs = self._engine_procs()
+        if not procs:
+            logger.error("rsi: the engine runs in this process: cannot kill it")
+            return
+        for p in procs:
+            try:
+                root = psutil.Process(p.pid)
+                victims = root.children(recursive=True) + [root]
+            except psutil.NoSuchProcess:
+                continue
+            for v in victims:
+                with contextlib.suppress(psutil.NoSuchProcess):
+                    v.kill()
+        self.llm.llm_engine.engine_core.resources.engine_dead = True
+
+    @contextlib.contextmanager
+    def _deadline(self):
+        """Kill the engine if the block runs longer than timeout_s (a
+        candidate that loops or deadlocks). Yields an Event set on timeout."""
+        fired = threading.Event()
+
+        def fire() -> None:
+            fired.set()
+            logger.error("rsi: no result after %.0fs: killing the engine", self.timeout_s)
+            self._kill_engine()
+
+        self._timer = threading.Timer(self.timeout_s, fire)
+        self._timer.daemon = True
+        self._timer.start()
+        try:
+            yield fired
+        finally:
+            self._disarm()
+
+    def _disarm(self) -> None:
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+
+    def _utility(self, name: str, *args: Any) -> Any:
+        client = self.llm.llm_engine.engine_core
+        core = getattr(client, "engine_core", None)
+        if core is not None and hasattr(core, name):  # in-process engine
+            return getattr(core, name)(*args)
+        return client.call_utility(name, *args)
 
     def _alive(self) -> bool:
         core = self.llm.llm_engine.engine_core
@@ -348,14 +444,9 @@ class Runtime:
             SamplingParams(max_tokens=self.spec.max_tokens, temperature=0,
                            ignore_eos=True), use_tqdm=False)
         self._completions = [list(o.outputs[0].token_ids) for o in gen]
-        rng = random.Random(0)
         vocab = min(getattr(tok, "vocab_size", 32000), 32000)
-        self._workloads = []
-        for w in self.spec.workloads:
-            prompts = [{"prompt_token_ids": [rng.randrange(100, vocab)
-                                             for _ in range(w["input_len"])]}
-                       for _ in range(w["num_prompts"])]
-            self._workloads.append((w, prompts))
+        self._workloads = _requests(self.spec.workloads, random.Random(0), vocab)
+        self._holdout = _requests(self.spec.holdout, random.Random(1), vocab)
 
     def _teacher_forced(self) -> list[list[tuple[float, int, float]]]:
         """(logprob, rank, top-1 logprob) of every reference completion token,
@@ -401,26 +492,30 @@ class Runtime:
                        and res["flips"] <= self.spec.max_flips)
         return res
 
-    def _measure(self) -> dict:
-        """Per workload: median seconds over `repeats` runs and its noise
-        (relative half-range of the runs)."""
+    def _run(self, w: dict, reqs: list) -> float:
+        """One pass of a workload from a cold prefix cache: seconds."""
         from vllm import SamplingParams
 
+        sps = [SamplingParams(max_tokens=n, temperature=0, ignore_eos=True)
+               for _, n in reqs]
+        self.llm.reset_prefix_cache()
+        t = time.perf_counter()
+        outs = self.llm.generate([p for p, _ in reqs], sps, use_tqdm=False)
+        dt = time.perf_counter() - t
+        bad = [o.outputs[0].finish_reason for o in outs
+               if o.outputs[0].finish_reason not in ("length", "stop")]
+        if bad:
+            raise RuntimeError(f"workload {w['name']}: requests finished with {bad[0]}")
+        return dt
+
+    def _measure(self, workloads: list | None = None) -> dict:
+        """Per workload: median seconds over `repeats` runs and its noise
+        (relative half-range of the runs)."""
         out = {}
-        for w, prompts in self._workloads:
-            sp = SamplingParams(max_tokens=w["output_len"], temperature=0,
-                                ignore_eos=True)
+        for w, reqs in self._workloads if workloads is None else workloads:
             times = []
             for i in range(self.spec.warmup + self.spec.repeats):
-                self.llm.reset_prefix_cache()
-                t = time.perf_counter()
-                outs = self.llm.generate(prompts, sp, use_tqdm=False)
-                dt = time.perf_counter() - t
-                bad = [o.outputs[0].finish_reason for o in outs
-                       if o.outputs[0].finish_reason not in ("length", "stop")]
-                if bad:
-                    raise RuntimeError(f"workload {w['name']}: requests finished "
-                                       f"with {bad[0]}")
+                dt = self._run(w, reqs)
                 if i >= self.spec.warmup:
                     times.append(dt)
             med = _median(times)
@@ -459,18 +554,29 @@ class Runtime:
         with self.lock:
             tid = uuid.uuid4().hex[:10]
             res: dict[str, Any] = {"id": tid, "label": label, "time": _now(),
-                                   "expect": expect}
+                                   "expect": expect, **self._started()}
             t0 = time.perf_counter()
             timings = res["timings"] = {}
             files = self._files_of(candidate)
             res["files"] = sorted(files)
             self._put(files)
             try:
-                self._run_trial(res, timings, expect, perf)
+                with self._deadline() as fired:
+                    self._run_trial(res, timings, expect, perf)
+                if fired.is_set():
+                    res["verdict"] = "timeout"
+                    res["error"] = (f"no result after {self.timeout_s:.0f}s (a loop or "
+                                    "deadlock?): the engine was killed and restarted "
+                                    "on the baseline")
+                    res.pop("traceback", None)
+                    if not self._alive():
+                        timings["restart_s"] = round(self._restart_baseline(), 3)
             finally:
                 self._restore()
                 timings["total_s"] = round(time.perf_counter() - t0, 3)
+                self._ended(res)
             self.trials[tid] = {"files": files, "perf": res.get("perf_raw"),
+                                "perf_summary": res.get("perf"), "label": label,
                                 "verdict": res["verdict"]}
             while len(self.trials) > 64:
                 self.trials.pop(next(iter(self.trials)))
@@ -492,6 +598,7 @@ class Runtime:
                          if r.get(k) is not None}
         if errs := _errors(r):
             res["reload"]["errors"] = errs
+        self._details(res, r)
         phases = {}
         for out in r.get("phases", {}).values():
             for x in out:
@@ -510,6 +617,8 @@ class Runtime:
             res["reload"]["action"] = "restart"
         elif status == "failed" or not self._alive():
             res["verdict"] = "crashed"
+            if codes := self._exit_codes():
+                res["error"] = f"the engine process exited (exit codes {codes})"
             timings["restart_s"] = round(self._restart_baseline(), 3)
             return
         elif status not in ("committed", "noop"):
@@ -538,20 +647,51 @@ class Runtime:
                 res["perf"]["_overall"]["fresh_baseline"] = True
                 res["verdict"] = verdict(gate, res["perf"])
         except Exception as e:
-            res["error"] = f"{type(e).__name__}: {e}"[:2000]
+            res["error"] = f"{type(e).__name__}: {e}"[:4000]
             res["verdict"] = "crashed"
             if not self._alive():
+                if codes := self._exit_codes():
+                    res["error"] += f" (engine exit codes {codes})"
                 timings["restart_s"] = round(self._restart_baseline(), 3)
-            # else: probation rolled the candidate back (the step raised)
+            else:  # probation rolled the candidate back: the step's traceback
+                self._details(res, r, probation=True)
+
+    def _details(self, res: dict, r: dict, probation: bool = False) -> None:
+        """The tracebacks of a failed reload (per process), or of the step
+        that raised while the candidate was on probation."""
+        tbs = [f"[{x.get('role')}] {x['traceback']}"
+               for out in r.get("phases", {}).values() for x in out
+               if isinstance(x, dict) and x.get("traceback")]
+        if probation:
+            with contextlib.suppress(Exception):
+                lf = self._utility("hotswap_state").get("last_probation_failure") or {}
+                if lf.get("txn") == r.get("txn") and lf.get("traceback"):
+                    tbs += [f"[worker rank {w.get('rank')}] {w['traceback']}"
+                            for w in lf.get("worker_tracebacks") or []]
+                    tbs.append(f"[step] {lf['traceback']}")
+        if tbs:
+            res["traceback"] = "\n".join(tbs[:3])[-12000:]
+
+    def _started(self) -> dict:
+        now = time.time()
+        return {"started": round(now, 3), "idle_s": round(now - self._last_end, 3)}
+
+    def _ended(self, res: dict) -> None:
+        self._last_end = time.time()
+        res["ended"] = round(self._last_end, 3)
 
     def _restart_baseline(self) -> float:
         self._restore()
         return self._restart("the candidate crashed the engine")
 
-    def accept(self, trial_id: str, cold: bool = False) -> dict:
+    def accept(self, trial_id: str, cold: bool = False, force: bool = False) -> dict:
         """Make a trial's code the new baseline (on disk and live). Its speed
         becomes the new perf baseline; the correctness reference stays the
         one from startup, so accepted changes cannot drift step by step.
+
+        The holdout workloads are measured first: a trial that makes them
+        slower is refused ("rejected_holdout"; force=True accepts anyway).
+        With commit=True the change is committed to the source repository.
 
         cold: also start a fresh vLLM process on the code now on disk and
         check it generates the same greedy tokens as this engine (catches
@@ -561,23 +701,87 @@ class Runtime:
             tr = self.trials.get(trial_id)
             if tr is None:
                 raise CandidateError(f"unknown trial {trial_id}")
-            if tr["verdict"] in ("crashed", "rejected"):
+            if tr["verdict"] in ("crashed", "rejected", "timeout"):
                 raise CandidateError(f"trial {trial_id} was {tr['verdict']}")
-            for rel, text in tr["files"].items():
-                self._write(rel, text)
-                self.baseline.pop(rel, None)
-            t = time.perf_counter()
-            r = self.reload()
-            out = {"id": trial_id, "status": r.get("status"), "time": _now(),
-                   "event": "accept", "apply_s": round(time.perf_counter() - t, 3)}
-            if r.get("status") not in ("committed", "noop"):
-                out["errors"] = _errors(r)
-            # measured on exactly this code
-            self.base_perf = tr.get("perf") or self._measure()
-            if cold:
-                out["cold"] = self._cold_check()
+            out: dict[str, Any] = {"id": trial_id, "event": "accept", "time": _now(),
+                                   **self._started()}
+            self._put(tr["files"])
+            try:
+                with self._deadline() as fired:
+                    try:
+                        self._accept(tr, out, force)
+                    except Exception as e:  # the engine died
+                        out.update(status="failed", error=f"{type(e).__name__}: {e}"[:4000])
+                if fired.is_set():
+                    out.update(status="timeout", error=f"no result after "
+                               f"{self.timeout_s:.0f}s: restarted on the baseline")
+            finally:
+                if out.get("status") != "accepted":
+                    self._restore()
+                    if not self._alive():
+                        self._restart_baseline()
+            if out["status"] == "accepted":
+                if cold:
+                    out["cold"] = self._cold_check()
+                if self.commit:
+                    out["commit"] = self._git_commit(trial_id, tr)
+            self._ended(out)
             self._journal(out)
             return out
+
+    def _accept(self, tr: dict, out: dict, force: bool) -> None:
+        t = time.perf_counter()
+        r = self.reload()
+        out["apply_s"] = round(time.perf_counter() - t, 3)
+        if r.get("status") not in ("committed", "noop"):
+            out.update(status="failed", errors=_errors(r))
+            return
+        if self._holdout:
+            t = time.perf_counter()
+            raw = self._measure(self._holdout)
+            out["holdout_s"] = round(time.perf_counter() - t, 3)
+            out["holdout"] = compare_perf(self.base_holdout, raw, self.spec.min_effect)
+            # the whole history: accepted code against the code at startup
+            out["holdout_vs_start"] = compare_perf(
+                self.start_holdout, raw, 0.0)["_overall"]["time_ratio"]
+            if verdict(None, out["holdout"]) == "worse" and not force:
+                out["status"] = "rejected_holdout"
+                return
+            self.base_holdout = raw
+        for rel in tr["files"]:  # the candidate on disk is the baseline now
+            self.baseline.pop(rel, None)
+        # measured on exactly this code
+        self.base_perf = tr.get("perf") or self._measure()
+        out["status"] = "accepted"
+
+    def _git(self, *args: str) -> str:
+        env = {**os.environ, "GIT_AUTHOR_NAME": "vllm-hotswap rsi",
+               "GIT_AUTHOR_EMAIL": "rsi@localhost", "GIT_COMMITTER_NAME": "vllm-hotswap rsi",
+               "GIT_COMMITTER_EMAIL": "rsi@localhost"}
+        r = subprocess.run(["git", *args], cwd=self.root, env=env, text=True,
+                           capture_output=True)
+        if r.returncode:
+            raise RuntimeError(f"git {args[0]}: {r.stderr.strip()}")
+        return r.stdout.strip()
+
+    def _git_head(self) -> str:
+        top = self._git("rev-parse", "--show-toplevel")
+        if os.path.realpath(top) != self.root:
+            raise ValueError(f"commit=True needs a git repository at {self.root} "
+                             f"(found {top})")
+        return self._git("rev-parse", "HEAD")
+
+    def _git_commit(self, trial_id: str, tr: dict) -> str:
+        paths = sorted(tr["files"])
+        self._git("add", "-A", "--", *paths)
+        if self._git("status", "--porcelain", "--", *paths):
+            perf = (tr.get("perf_summary") or {}).get("_overall", {})
+            self._git("commit", "-q", "-m",
+                      f"rsi: accept {tr.get('label') or trial_id}\n\ntrial {trial_id}, "
+                      f"verdict {tr['verdict']}, time ratio {perf.get('time_ratio')}",
+                      "--", *paths)
+        self.head = self._git("rev-parse", "HEAD")
+        return self.head
 
     def _cold_check(self) -> dict:
         from vllm import SamplingParams
@@ -598,6 +802,47 @@ class Runtime:
         res["seconds"] = round(time.perf_counter() - t, 1)
         return res
 
+    def profile(self, candidate: dict | None = None, workload: str | None = None,
+                rows: int = 25) -> dict:
+        """Where the time goes in one run of a trial workload (the first by
+        default), on the baseline or on a candidate: Python functions in the
+        engine-core process and on the workers, and GPU kernels per worker."""
+        with self.lock:
+            names = [w["name"] for w, _ in self._workloads]
+            name = workload or names[0]
+            if name not in names:
+                raise CandidateError(f"unknown workload {name!r}: {names}")
+            w, reqs = self._workloads[names.index(name)]
+            files = self._files_of(candidate) if candidate else {}
+            self._put(files)
+            out: dict[str, Any] = {"workload": name, "code": "candidate" if files
+                                   else "baseline", **self._started()}
+            try:
+                with self._deadline() as fired:
+                    r = self.reload()
+                    if r.get("status") not in ("committed", "noop"):
+                        out.update(error="the code did not load", errors=_errors(r))
+                        self._details(out, r)
+                    else:
+                        self._run(w, reqs)  # warm up
+                        self._utility("hotswap_profile", "start", rows)
+                        try:
+                            out["wall_s"] = round(self._run(w, reqs), 4)
+                        finally:
+                            prof = self._utility("hotswap_profile", "stop", rows)
+                        out["engine"] = prof.get("engine")
+                        out["workers"] = prof.get("workers")
+                if fired.is_set():
+                    out["error"] = f"no result after {self.timeout_s:.0f}s"
+            except Exception as e:
+                out["error"] = f"{type(e).__name__}: {e}"[:4000]
+            finally:
+                self._restore()
+                if not self._alive():
+                    self._restart_baseline()
+                self._ended(out)
+            return out
+
     def rebaseline(self) -> dict:
         """Measure the baseline speed again (GPU clocks drift): goes back to
         the baseline code first."""
@@ -605,6 +850,8 @@ class Runtime:
             self._restore()
             r = self.reload()
             self.base_perf = self._measure()
+            if self._holdout:
+                self.base_holdout = self._measure(self._holdout)
             return {"reload": r.get("status"),
                     "perf": {k: {"median_s": round(v["median_s"], 5),
                                  "noise": round(v["noise"], 4)}
@@ -612,7 +859,9 @@ class Runtime:
 
     def status(self) -> dict:
         return {"model": self.model, "root": self.root, "allow": self.allow,
-                "deny": self.deny, "restarts": self.restarts,
+                "deny": self.deny, "restarts": self.restarts, "commit": self.head,
+                "timeout_s": round(self.timeout_s, 1),
+                "workloads": [w["name"] for w, _ in self._workloads],
                 "timings": {k: round(v, 3) for k, v in self.timings.items()},
                 "reference_noise": self.reference_noise,
                 "baseline_files_touched": sorted(self.baseline),
@@ -636,6 +885,22 @@ class Runtime:
                 pass
 
 
+def _requests(specs: list[dict], rng: random.Random, vocab: int) -> list:
+    """(workload, [(prompt, output length)]); a length given as [lo, hi] is
+    drawn per request."""
+    def pick(v):
+        return rng.randint(*v) if isinstance(v, (list, tuple)) else v
+
+    out = []
+    for w in specs:
+        reqs = []
+        for _ in range(w["num_prompts"]):
+            ids = [rng.randrange(100, vocab) for _ in range(pick(w["input_len"]))]
+            reqs.append(({"prompt_token_ids": ids}, pick(w["output_len"])))
+        out.append((w, reqs))
+    return out
+
+
 def _errors(report: dict) -> list[str]:
     return [str(e.get("error", e)) if isinstance(e, dict) else str(e)
             for e in report.get("errors", [])][:5]
@@ -644,7 +909,8 @@ def _errors(report: dict) -> list[str]:
 # ------------------------------------------------------------------ server
 
 def serve(rt: Runtime, host: str, port: int) -> None:
-    """JSON over HTTP: POST /trial, /preview, /accept, /rebaseline; GET /status."""
+    """JSON over HTTP: POST /trial, /preview, /accept, /profile, /rebaseline;
+    GET /status."""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     class Handler(BaseHTTPRequestHandler):
@@ -673,7 +939,11 @@ def serve(rt: Runtime, host: str, port: int) -> None:
                     return self._reply(200, rt.preview(body))
                 if self.path == "/accept":
                     return self._reply(200, rt.accept(body["id"],
-                                                      cold=body.get("cold", False)))
+                                                      cold=body.get("cold", False),
+                                                      force=body.get("force", False)))
+                if self.path == "/profile":
+                    opts = {k: body.pop(k) for k in ("workload", "rows") if k in body}
+                    return self._reply(200, rt.profile(body or None, **opts))
                 if self.path == "/rebaseline":
                     return self._reply(200, rt.rebaseline())
                 self._reply(404, {"error": "unknown path"})
@@ -707,6 +977,10 @@ def main(argv: list[str] | None = None) -> None:
     ap.add_argument("--journal", default="rsi_journal.jsonl")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--timeout", type=float, help="seconds per trial (default: "
+                    "from the startup time)")
+    ap.add_argument("--commit", action="store_true",
+                    help="commit accepted trials (the source root is a git repo)")
     a = ap.parse_args(argv)
     ev = a.eval
     if ev.startswith("@"):
@@ -718,7 +992,7 @@ def main(argv: list[str] | None = None) -> None:
     # stopping the server puts the baseline sources back (serve's finally)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     rt = Runtime(a.model, json.loads(a.llm), json.loads(ev), allow=a.allow,
-                 deny=a.deny, journal=a.journal)
+                 deny=a.deny, journal=a.journal, timeout_s=a.timeout, commit=a.commit)
     serve(rt, a.host, a.port)
 
 

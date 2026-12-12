@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import logging
 import time
+import traceback
 from typing import Any
 
 logger = logging.getLogger("vllm.hotswap")
@@ -92,6 +93,12 @@ def _recover(core: Any, txn_id: str, error: Exception, revert, on_failure) -> No
     logger.exception("hot_reload %s: a step failed while the reload was on "
                      "probation; rolling back every process", txn_id)
     _drain(core)
+    from . import worker_ops
+    from .engine import _rpc
+
+    # where it was raised, from the workers (in their own processes)
+    workers = [r for r in _rpc(core, worker_ops.last_error, time.time() - 60, timeout=30)
+               if isinstance(r, dict) and r.get("traceback")]
     revert()
     message = (f"hot reload {txn_id} rolled back: the new code raised "
                f"{type(error).__name__}: {error}")[:2000]
@@ -99,6 +106,8 @@ def _recover(core: Any, txn_id: str, error: Exception, revert, on_failure) -> No
     core._reset_caches()
     rollbacks += 1
     last_failure = {"txn": txn_id, "error": f"{type(error).__name__}: {error}"[:2000],
+                    "traceback": "".join(traceback.format_exception(error))[-8000:],
+                    "worker_tracebacks": workers[:2],
                     "failed_requests": len(failed), "request_ids": failed[:100],
                     "time": time.time()}
     on_failure(message)

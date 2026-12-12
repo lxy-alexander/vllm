@@ -87,12 +87,15 @@ def main():
         same = edit(QWEN3, FWD_OLD, MUL1 + FWD_OLD)
         r1 = rt.trial({"diff": diff(QWEN3, same)}, label="noop-mul")
         out["same"] = r1
-        # two compiles of the same code may pick different kernels (Inductor
-        # benchmarks them): exact only without torch.compile
+        # usually exact, but kernel choice can vary from run to run (Inductor
+        # benchmarks kernels; seen once in eager on H100: 0.084 on the first
+        # trial, 0 later): within tolerance. A wrong code version is far off
+        # (halving the hidden states: 3.7).
         exact = lambda r: "correctness" in r and (  # noqa: E731
-            r["correctness"]["max_abs"] == 0.0
-            or (MODE == "compile" and r["correctness"]["pass"]))
+            r["correctness"]["max_abs"] == 0.0 or r["correctness"]["pass"])
         checks["same"] = r1["verdict"] == "same" and exact(r1)
+        checks["timestamps"] = (r1["ended"] > r1["started"] and r1["idle_s"] >= 0
+                                and r1["ended"] - r1["started"] >= r1["timings"]["total_s"] - 0.01)
         checks["restored_after_trial"] = digest() == before
 
         # 2. wrong numerics: incorrect (no perf run)
@@ -125,6 +128,9 @@ def main():
         r5 = rt.trial({"files": {QWEN3: boom}}, label="boom")
         out["crashed"] = r5
         checks["crashed"] = r5["verdict"] == "crashed" and rt.restarts == 0
+        # the agent sees where it raised
+        checks["traceback"] = "boom" in r5.get("traceback", "") and "qwen3.py" in r5.get(
+            "traceback", "")
 
         # 6. numerics may change on purpose: not gated
         r6 = rt.trial({"files": {QWEN3: edit(
@@ -147,7 +153,8 @@ def main():
         t = time.perf_counter()
         acc = rt.accept(r8["id"], cold=MODE == "eager")
         out["accept"] = {**acc, "wall_s": round(time.perf_counter() - t, 3)}
-        checks["accept_noop"] = acc["status"] == "noop" and text(QWEN3) == same
+        # (the holdout workloads: no change)
+        checks["accept_noop"] = acc["status"] == "accepted" and text(QWEN3) == same
         if MODE == "eager":
             checks["accept_cold"] = acc["cold"]["match"]
         r9 = rt.trial({"files": {SCHED: slow}}, perf=False, label="after-accept")
@@ -158,13 +165,36 @@ def main():
         # then the original one is "better", confirmed on a fresh baseline
         orig_sched = text(SCHED)
         rs_ = rt.trial({"files": {SCHED: slow}}, label="slow-base")
-        rt.accept(rs_["id"])
+        # slower on the holdout workloads too: refused, unless forced
+        refused = rt.accept(rs_["id"])
+        out["holdout_refused"] = refused
+        checks["holdout_refused"] = (refused["status"] == "rejected_holdout"
+                                     and text(SCHED) == orig_sched)
+        forced = rt.accept(rs_["id"], force=True)
+        checks["holdout_forced"] = forced["status"] == "accepted" and text(SCHED) == slow
         rb = rt.trial({"files": {SCHED: orig_sched}}, label="faster")
         out["faster"] = rb
         checks["better_confirmed"] = (rb["verdict"] == "better" and "confirm_s" in rb["timings"]
                                       and rb["perf"]["_overall"].get("fresh_baseline"))
-        rt.accept(rb["id"])
-        checks["baseline_back"] = text(SCHED) == orig_sched
+        acc_b = rt.accept(rb["id"])
+        checks["baseline_back"] = (acc_b["status"] == "accepted" and text(SCHED) == orig_sched
+                                   and acc_b["holdout_vs_start"] < 1.1)
+        # 8c. where the time goes, on the baseline and on a candidate
+        prof = rt.profile(rows=300)
+        pc = rt.profile({"files": {SCHED: slow}}, rows=300)
+        out["profile"] = {"wall_s": prof.get("wall_s"), "error": prof.get("error"),
+                          "cand_wall_s": pc.get("wall_s"), "cand_error": pc.get("error"),
+                          "kernels": (prof.get("workers") or [{}])[0].get("kernels", [])[:3],
+                          "engine": (prof.get("engine") or {}).get(
+                              "vllm_by_cumulative_time", [])[:5]}
+        checks["profile"] = (not prof.get("error") and prof["workers"][0]["kernels"]
+                             and prof["workers"][0]["gpu_busy_s"] > 0
+                             and any("scheduler.py" in r["fn"] for r in
+                                     prof["engine"]["vllm_by_cumulative_time"]
+                                     + prof["engine"]["by_self_time"])
+                             and pc.get("code") == "candidate" and not pc.get("error")
+                             and pc["wall_s"] > prof["wall_s"])
+        checks["profile_restored"] = text(SCHED) == orig_sched
         rs = [r1, r2, r3, r4, r5, r6, r8, r9, rb]
         if MODE == "eager":
             # 9. the process dies: crashed, the engine restarts on the baseline
@@ -200,6 +230,18 @@ def main():
                                      and r13["reload"].get("action") == "restart"
                                      and r13["correctness"]["pass"] and rt.restarts == 3)
             rs.append(r13)
+            # 9c. a candidate that never returns: killed after the timeout
+            hang = edit(SCHED, SCHED_OLD, SCHED_OLD + (
+                "        while self.requests: pass\n"))
+            keep, rt.timeout_s = rt.timeout_s, 60
+            r14 = rt.trial({"files": {SCHED: hang}}, label="hang")
+            rt.timeout_s = keep
+            out["hang"] = r14
+            ok4 = rt.trial({"files": {SCHED: slow}}, perf=False, label="after-hang")
+            checks["timeout"] = (r14["verdict"] == "timeout" and rt.restarts == 4
+                                 and 60 <= r14["timings"]["total_s"] < 200
+                                 and ok4["correctness"]["pass"])
+            rs += [r14, ok4]
             # 10. needs a restart (__init__ of a live non-model object)
             init = edit(SCHED, "        self.vllm_config = vllm_config\n",
                         "        self.vllm_config = vllm_config\n        self._x = 1\n")

@@ -34,17 +34,20 @@ python -m vllm_hotswap.rsi --model Qwen/Qwen3-0.6B \
 - --llm：传给 LLM(...) 的参数，JSON。
 - --eval：评估设置，JSON 或 @文件，字段见下表。
 - --allow / --deny：候选可以改的文件（相对源码根目录的通配符），默认只允许 vllm/**.py；vllm_hotswap 自身总是禁止改。
-- --journal：每次试验追加一行 JSON。
+- --journal：每次试验和接受追加一行 JSON，带开始时间 started、结束时间 ended，以及距上一次调用结束的空闲时间 idle_s（也就是 agent 思考的时间）。
+- --timeout：单次试验（以及接受、分析）的时限，秒。超时就杀掉引擎进程和 worker，按基线代码重启，结论为 timeout。默认按启动耗时估算：max(300, 3 × 启动 + 10 × 测速)。
+- --commit：源码根目录是 git 仓库时，每次接受自动提交被改的文件，提交信息里有试验 id、label 和速度比。
 
-启动时先生成参考输出（贪心，固定长度），再测一遍基线速度，然后打印 RSI_READY。之后的接口：
+启动时先生成参考输出（贪心，固定长度），再测一遍基线速度和留出负载，然后打印 RSI_READY。之后的接口：
 
 | 接口 | 作用 |
 |---|---|
 | POST /trial | 试一个候选：{"diff": "git diff 的内容"} 或 {"files": {"相对路径": "新内容"}}；可带 expect、perf、label |
 | POST /preview | 只预估代价（dry run），不改任何东西：返回 predicted_action（python / graphs / compile / rebuild / restart） |
-| POST /accept | {"id": 试验 id}，把这个候选定为新基线；可带 "cold": true，用新进程冷启动再核对一遍 |
-| POST /rebaseline | 退回基线代码，重测基线速度（GPU 频率漂移时用） |
-| GET /status | 当前基线、参考噪声、启动耗时、评估设置 |
+| POST /accept | {"id": 试验 id}，先跑留出负载，没有变慢才把候选定为新基线（status 为 accepted；变慢为 rejected_holdout，可带 "force": true 强制接受）；可带 "cold": true，用新进程冷启动再核对一遍 |
+| POST /profile | 跑一遍试验负载并分析时间花在哪：引擎进程和 worker 里的 Python 函数（自身时间、累计时间），每个 worker 的 GPU 内核（占 GPU 时间的比例）以及 GPU 忙碌时间 gpu_busy_s。不带候选分析基线，带 diff 或 files 分析候选；可带 workload、rows |
+| POST /rebaseline | 退回基线代码，重测基线速度和留出负载（GPU 频率漂移时用） |
+| GET /status | 当前基线、参考噪声、启动耗时、评估设置、负载名、时限、基线提交 |
 
 Python 里也可以直接用：
 
@@ -77,7 +80,8 @@ if res["verdict"] == "better":
 | incorrect | logprob 偏差超过 logprob_tol，或 top-1 翻转（不算近似平局）超过 max_flips；不再测速度 |
 | unmeasured | perf=false 时，正确性通过（或 expect="any"） |
 | rejected | 热更新被拒绝（语法错误、结构性改动等），errors 里是原因 |
-| crashed | 新代码在热更新的预演、探测前向或评估中抛异常（已回滚，引擎继续用），或让进程退出（自动重启到基线代码） |
+| crashed | 新代码在热更新的预演、探测前向或评估中抛异常（已回滚，引擎继续用），或让进程退出（自动重启到基线代码）。traceback 字段是完整的报错位置：热更新各阶段每个进程的 traceback，评估中抛异常时是出错那一步的 traceback；进程退出时 error 里有退出码 |
+| timeout | 超过时限没有结果（死循环、死锁），引擎被杀掉后按基线重启 |
 
 expect="any" 表示这次改动本来就会改变数值（例如换采样算法），正确性照样算出来写进结果，但不作为是否通过的条件。
 
@@ -92,6 +96,9 @@ expect="any" 表示这次改动本来就会改变数值（例如换采样算法�
 | workloads | decode：64 条 × 输入 64 × 输出 128；prefill：64 条 × 输入 1024 × 输出 1 | 速度负载，可以换成和优化目标一致的负载 |
 | repeats / warmup | 5 / 1 | 每组负载重复次数 / 预热次数 |
 | min_effect | 0.02 | 速度变化至少要超过这个比例才算数 |
+| holdout | holdout_mixed：48 条，输入 16–1536，输出 16–256；holdout_chat：96 条，输入 128–512，输出 32–128（长度逐条随机） | 留出负载，只在接受时测，试验结果里看不到；用 [] 关闭 |
+
+留出负载和试验负载的请求形状、token 都不同（随机种子不同，长度逐条抽取）。agent 只看得到试验负载的结果，如果它的改动只对试验负载有效，接受时会在留出负载上暴露出来。接受结果里的 holdout_vs_start 是当前代码相对启动时代码的留出负载时间比，连起来就是整个优化过程的进展曲线。
 
 参考输出固定在启动时的代码上。接受一个候选后，速度基线换成新的，但正确性参考不变，避免一次次接受小偏差、累积漂移。
 
@@ -102,8 +109,36 @@ expect="any" 表示这次改动本来就会改变数值（例如换采样算法�
 - 只覆盖引擎进程和 worker 里的代码。前端进程（LLM 对象所在的进程）里的代码，例如输入预处理、输出处理，不会被热更新；改这些要重启。
 - 正确性检查的前提是参考输出能复现。启动时会把参考连算两遍，结果写在 status 的 reference_noise 里；不为 0 时会打警告。在 4 张 RTX A5000（PCIe）上实测：单卡时贪心输出取决于批次组成（同一条 prompt 单独跑和三条一起跑，第 12 个 token 就不同）；TP=2 时同一批输入连跑 6 次出现 2 种结果，关掉 custom all-reduce 也一样；PP=2 时参考两遍的 logprob 最大差 0.117，超过默认容差。设置 VLLM_BATCH_INVARIANT=1 后，TP=2 连跑 6 次完全一致。这类硬件上做 RSI 请打开它（速度会变慢，但候选和基线在同一条件下比较）。
 - 评估是在一个引擎上串行跑的，不能同时试多个候选。
+- 超时只能杀掉引擎进程。引擎跑在调用方进程里时（VLLM_ENABLE_V1_MULTIPROCESSING=0）没有办法中断，只打日志。
 - 正确性检查只覆盖贪心解码下的这些 prompt；采样、结构化输出、多模态等路径要自己加 prompt 或负载。
 - torch.compile 模式下，同一份代码在同一进程里编译过一次后会被记住（按被追踪文件的代码指纹，最多 4 个版本；多卡时所有 rank 都有才复用），换回来时只需要重录图。但每个新版本仍要编译一次，单次试验 7 到 10 s（0.6B）。频繁改模型代码时建议用 eager 或 CUDA Graph（-O0）模式做试验，最后再在编译模式下确认。
+
+### 接入 agent（MCP）
+
+vllm_hotswap/mcp_server.py 是一个 MCP 服务（stdio，只用标准库），把上面的 HTTP 接口包成 7 个工具：status、profile、preview、trial、accept、rebaseline、sync。initialize 时把使用说明（每个结论的含义、推荐流程、规则）作为 instructions 发给 agent；python -m vllm_hotswap.mcp_server --guide 打印同一份说明，可以放进系统提示。
+
+推荐的布置：试验运行时用的源码目录是一个 git 仓库，agent 在它的一个 worktree 里改代码。
+
+```
+git -C /path/to/src worktree add --detach /path/to/agent-wt HEAD
+python -m vllm_hotswap.rsi --model Qwen/Qwen3-8B --commit --port 8765 ...
+```
+
+Claude Code 的 .mcp.json：
+
+```
+{"mcpServers": {"vllm-rsi": {
+  "command": "/path/to/python",
+  "args": ["-m", "vllm_hotswap.mcp_server"],
+  "env": {"RSI_URL": "http://127.0.0.1:8765", "RSI_WORKTREE": "/path/to/agent-wt"}}}}
+```
+
+- trial、preview、profile 不带 diff 时，候选就是 worktree 相对基线提交的改动（只取 allow 覆盖的目录，agent 在 worktree 里记的笔记不会被当成候选；新文件也算）。
+- worktree 不包含当前基线提交时（别的候选已经被接受）拒绝试验，提示先 sync，避免把已接受的改动退回去。
+- sync 把 worktree 切到基线提交，丢掉未提交的改动。
+- 没有配置 RSI_WORKTREE 或运行时没开 --commit 时，agent 直接传 diff。
+
+实验结束后用 python -m vllm_hotswap.journal_report rsi_journal.jsonl 汇总记录：试验数、每小时试验数、各结论的个数、等待时间（试验和接受内部）和空闲时间（两次调用之间，即 agent 思考和改代码）及等待占比、试验耗时中位数、接受结果，以及每次接受后的 holdout_vs_start（时间, 比值），也就是进展曲线。
 
 RSI 用不到的部分：自动模式（VLLM_HOTSWAP_AUTO）、DP 两阶段提交、通信轨迹预演和 finalize 看门狗（多卡）、supervisor 和版本库、后台编译、verify 的 dummy 输入检查。它们是给"一边服务一边改代码"准备的，默认都不打开或在单卡试验里不起作用，试验运行时不依赖它们。
 
@@ -486,6 +521,18 @@ tests/e2e_rsi.py {eager,graph,compile}、tests/e2e_rsi_http.py，全部通过。
 - 多卡下编译版本的复用：每个 rank 先查自己的缓存，再用 world 组做一次 MIN all_reduce，所有 rank 都有才复用，否则一起重新编译。TP=2 换回编译过的版本 5.5 s，重新编译 13–16 s。DP>1 时不复用（MoE 的各引擎 forward 是联动的，不能各自决定）。
 - PP=2 时 forward 前面的 stage 返回 IntermediateTensors，测试里的改动只对 Tensor 生效。PP 流水线会掩盖调度器里的短 sleep，测试用 30 ms。
 - 同时跑两组测速会互相抢 CPU，出现假的"变慢"。测速类测试要单独跑。
+
+### 2026-12-12 接入 agent（超时、MCP、分析、留出负载、时间戳、自动提交）
+
+tests/e2e_rsi.py eager / graph / compile（H100 单卡）、tests/e2e_rsi.py eager / graph（A5000 TP=2，VLLM_BATCH_INVARIANT=1）、tests/e2e_mcp.py（H100 和 A5000 单卡）、tests/e2e_rsi_http.py、tests/e2e_llm.py eager、单元测试 38 个，全部通过。
+
+- 超时：候选在 schedule() 里死循环，时限 60 s。到时杀掉引擎进程和 worker，按基线重启，结论 timeout，整次试验 69–72 s（重启 9–12 s）；下一次试验正确性通过。TP=2 时两个 worker 进程一起被杀掉。
+- 留出负载：在调度器里 sleep 30 ms 的候选，接受时留出负载慢 3.6 倍，被拒绝，磁盘上的代码不变；force 后接受；之后把原调度器作为候选，判为 better，接受，holdout_vs_start 回到 1.00。数值不变的改动接受时留出负载判为不变。H100 上默认留出负载每次测量约 17 s（启动时一次，每次接受一次）；A5000 TP=2 约 44 s。
+- 分析：H100 上 decode 负载一遍 1.2 s，返回各内核占 GPU 时间的比例（FlashAttention 22%，两个 GEMM 10% 和 8%）和各进程的 Python 函数。A5000 TP=2、开 batch invariance 时，custom all-reduce 内核占 GPU 时间的 83%。
+- 分析的副作用：torch.profiler 停止后 CUPTI 默认不卸载，之后每次内核启动都变慢，同一引擎上的试验和留出负载因此慢了 5–14%（A5000 和 H100 都测到），一个数值不变的改动被判成 worse、接受被拒。现在开始分析前设置 TEARDOWN_CUPTI=1：分析前后速度不变，再分析一次也正常，CUDA Graph 模式下也没问题。
+- 报错位置：单卡时 worker 和引擎在同一个进程，异常的 traceback 直接可用。TP=2 时 worker 在别的进程，执行器只把异常消息传给引擎（"Worker failed with error 'boom'"）。现在插件在 worker 进程里记下异常的完整 traceback，试用期回滚时收集起来，试验结果里能看到出错的文件和行（qwen3.py 第 506 行）。
+- MCP：initialize、tools/list、status、profile、没有改动时的提示、preview、trial、accept（留出负载通过，生成提交，源码目录 HEAD 指向它）、worktree 落后于基线时拒绝、sync（切到新基线，worktree 里的笔记保留）、不在白名单的 diff 被拒，11 项通过。分析之后的试验速度变化 0.4%，判为不变。
+- H100 eager 下出现过一次：数值不变的改动在启动后的第一次试验里 max_abs 0.084，之后同一份代码的试验都是 0。可能是同一形状的 GEMM 在不同内存对齐下选了不同内核（启动时多跑了留出负载，显存分配位置变了）。在默认容差 0.1 以内，判为 same；真正改错的候选（hidden states 减半）偏差 3.7。
 
 ## 限制
 
