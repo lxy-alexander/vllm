@@ -196,7 +196,10 @@ def main():
         w0 = prof["workers"][0]
         checks["profile_attribution"] = (
             any("qwen3.py" in k.get("launched_by", "") for k in w0["kernels"][:5])
-            and any("qwen3.py" in o["at"] for o in w0.get("ops", [])[:5]))
+            and any("qwen3.py" in o["at"] for o in w0.get("ops", [])[:5])
+            # which projection: the module called from the model's forward
+            and any(o["at"].startswith(("Qwen3Attention.forward > ", "Qwen3MLP.forward > "))
+                    and "Linear" in o["at"] for o in w0.get("ops", [])))
         out["profile"]["ops"] = w0.get("ops", [])[:3]
         checks["profile"] = (not prof.get("error") and prof["workers"][0]["kernels"]
                              and prof["workers"][0]["gpu_busy_s"] > 0

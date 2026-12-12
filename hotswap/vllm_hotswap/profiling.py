@@ -108,17 +108,31 @@ def attrib_start(worker: Any) -> dict:
 
 
 def _where(stack: list[str]) -> str:
-    """The vLLM lines that led to an operation (innermost first in `stack`),
-    model file first."""
+    """Where an operation came from (`stack` is innermost first): the model
+    module whose forward ran it and the submodule it called
+    ("Qwen3Attention.forward > QKVParallelLinear"), then the vLLM frames,
+    model file first. A frame's line is where its function is defined (the
+    profiler records no call lines), so the module names tell calls in one
+    forward apart."""
     def short(f: str) -> str:
         return f[f.rfind("/vllm/") + 1:] if "/vllm/" in f else f
 
-    ours = [short(f) for f in stack if f.startswith("vllm/") or "/vllm/" in f]
-    ours = [f for f in ours if f.startswith("vllm/") and "vllm_hotswap" not in f]
+    def module(e: str) -> str:
+        return e[len("nn.Module: "):].rsplit("_", 1)[0]
 
+    frames = [short(f) for f in stack]
+    ours = [f for f in frames if f.startswith("vllm/") and "vllm_hotswap" not in f]
     model = [f for f in ours if "/model_executor/models/" in f]
     picked = ([model[0]] if model else []) + [f for f in ours[:2] if f not in model[:1]]
-    return " <- ".join(picked[:3]) or "(no vLLM frame)"
+    where = " <- ".join(picked[:3]) or "(no vLLM frame)"
+    if model:
+        i = frames.index(model[0])
+        inner = [module(e) for e in stack[:i] if e.startswith("nn.Module: ")]
+        owner = [module(e) for e in stack[i + 1:] if e.startswith("nn.Module: ")]
+        if owner:
+            name = f"{owner[0]}.{model[0].rsplit(': ', 1)[-1]}"
+            where = f"{name} > {inner[-1]} | {where}" if inner else f"{name} | {where}"
+    return where
 
 
 def attrib_stop(worker: Any, rows: int) -> dict:
@@ -160,8 +174,11 @@ def attrib_stop(worker: Any, rows: int) -> dict:
             "ops": [{**a, "device_ms": round(a["device_ms"], 3),
                      "share": round(a["device_ms"] / total, 4) if total else 0.0,
                      "kernels": [k for k, _ in a["kernels"].most_common(2)]} for a in top],
-            # kernel name -> the operation that spends most time in it
-            "launched_by": {k: c.most_common(1)[0][0] for k, c in by_kernel.items()}}
+            # kernel name -> the operations that launch it, by share of its time
+            # (one GEMM kernel often serves several projections)
+            "launched_by": {k: "; ".join(f"{src} ({ms / sum(c.values()):.0%})"
+                                         for src, ms in c.most_common(3))
+                            for k, c in by_kernel.items()}}
 
 
 def hotswap_profile(self: Any, action: str, rows: int = 25) -> dict:

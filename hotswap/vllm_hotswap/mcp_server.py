@@ -48,8 +48,12 @@ Loop:
    engine: the engine-core process (scheduler, batching, output handling),
      Python functions by own and cumulative time.
    workers[i].kernels: GPU kernels by share of GPU time, each with
-     launched_by: the operation and the vLLM lines that launched it (model
-     file line first).
+     launched_by: the operations that launched it with their share of its
+     time (one GEMM kernel often serves several projections). A location
+     reads "Qwen3Attention.forward > QKVParallelLinear | <frames>": the
+     model module whose forward ran it, the submodule it called, then the
+     vLLM frames. A frame's line number is where that function is defined,
+     not the calling line.
    workers[i].ops: operations ranked by the GPU time of their kernels, with
      the vLLM lines they come from.
    wall_s vs gpu_busy_s: if wall_s is much larger, the GPU waits for the CPU.
@@ -83,8 +87,9 @@ Loop:
    of min_effect (status.eval.min_effect, 2% by default) and twice the
    run-to-run spread measured on the baseline and on the candidate. Smaller
    real gains read as same; several small changes together can clear it.
-   The baseline is measured again before a trial when it is older than a few
-   minutes (timings.rebaseline_s), so drift does not read as a change.
+   When the baseline is older than a few minutes, a trial that passed the
+   correctness gate measures it again before measuring itself
+   (timings.rebaseline_s), so drift does not read as a change.
    A reload swaps code, not state a candidate created at run time: an
    attribute it set on a live object stays when the code goes back, so a
    later version of the same idea must not rely on its own earlier flag (use

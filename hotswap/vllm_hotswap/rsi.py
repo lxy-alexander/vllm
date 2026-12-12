@@ -594,16 +594,10 @@ class Runtime:
             res["files"] = sorted(files)
             if notes := notes_for(files):
                 res["notes"] = notes
-            if perf and time.time() - self._base_at > self.refresh_s:
-                t = time.perf_counter()
-                self._restore()
-                self.reload()
-                self._set_base(self._measure())
-                timings["rebaseline_s"] = round(time.perf_counter() - t, 3)
             self._put(files)
             try:
                 with self._deadline() as fired:
-                    self._run_trial(res, timings, expect, perf)
+                    self._run_trial(res, timings, expect, perf, files)
                 if fired.is_set():
                     res["verdict"] = "timeout"
                     res["error"] = (f"no result after {self.timeout_s:.0f}s (a loop or "
@@ -630,7 +624,8 @@ class Runtime:
                         res["verdict"], timings["total_s"])
             return res
 
-    def _run_trial(self, res: dict, timings: dict, expect: str, perf: bool) -> None:
+    def _run_trial(self, res: dict, timings: dict, expect: str, perf: bool,
+                   files: dict[str, str | None]) -> None:
         t = time.perf_counter()
         try:
             r = self.reload()
@@ -675,6 +670,8 @@ class Runtime:
             timings["correctness_s"] = round(time.perf_counter() - t, 3)
             gate = res["correctness"] if expect == "same" else None
             if perf and (gate is None or gate["pass"]):
+                if time.time() - self._base_at > self.refresh_s:
+                    self._refresh(files, timings)
                 t = time.perf_counter()
                 raw = self._measure()
                 timings["perf_s"] = round(time.perf_counter() - t, 3)
@@ -699,6 +696,18 @@ class Runtime:
                 timings["restart_s"] = round(self._restart_baseline(), 3)
             else:  # probation rolled the candidate back: the step's traceback
                 self._details(res, r, probation=True)
+
+    def _refresh(self, files: dict[str, str | None], timings: dict) -> None:
+        """Measure the stale baseline again, then load the candidate back
+        (only for a candidate that passed the correctness gate)."""
+        t = time.perf_counter()
+        self._restore()
+        self.reload()
+        self._set_base(self._measure())
+        self._put(files)
+        if (r := self.reload()).get("status") not in ("committed", "noop"):
+            raise RuntimeError(f"reloading the candidate after the baseline: {_errors(r)}")
+        timings["rebaseline_s"] = round(time.perf_counter() - t, 3)
 
     def _leak_check(self, res: dict, timings: dict) -> None:
         """After a candidate that changed the outputs or raised: load the

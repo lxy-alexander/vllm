@@ -38,7 +38,7 @@ python -m vllm_hotswap.rsi --model Qwen/Qwen3-0.6B \
 - --timeout：单次试验（以及接受、分析）的时限，秒。超时就杀掉引擎进程和 worker，按基线代码重启，结论为 timeout。默认按启动耗时估算：max(300, 3 × 启动 + 10 × 测速)。
 - --commit：源码根目录是 git 仓库时，每次接受自动提交被改的文件，提交信息里有试验 id、label 和速度比。
 - --budget：调用方（agent）的时间预算，秒。每个结果里带 elapsed_s 和 budget_left_s。
-- --refresh：基线速度的有效期，秒，默认 300。试验前发现基线比这更旧，就先退回基线代码重测一遍（结果的 timings.rebaseline_s）。A5000 上实测基线 10 分钟漂移约 1.7%，和默认噪声带 2% 差不多，不重测的话漂移会被当成候选的效果。引擎重启后下一次试验也会重测。
+- --refresh：基线速度的有效期，秒，默认 300。基线比这更旧时，通过正确性检查的试验在测自己之前先换回基线代码重测一遍，再换回候选（结果的 timings.rebaseline_s）；没通过正确性的试验不重测，省下一次测速（8B 上约 50 s）。A5000 上实测基线 10 分钟漂移约 1.7%，和默认噪声带 2% 差不多，不重测的话漂移会被当成候选的效果。引擎重启后下一次试验也会重测。
 
 启动时先生成参考输出（贪心，固定长度），再测一遍基线速度和留出负载，然后打印 RSI_READY。之后的接口：
 
@@ -47,7 +47,7 @@ python -m vllm_hotswap.rsi --model Qwen/Qwen3-0.6B \
 | POST /trial | 试一个候选：{"diff": "git diff 的内容"} 或 {"files": {"相对路径": "新内容"}}；可带 expect、perf、label |
 | POST /preview | 只预估代价（dry run），不改任何东西：返回 predicted_action（python / graphs / compile / rebuild / restart） |
 | POST /accept | {"id": 试验 id}，先跑留出负载，没有变慢才把候选定为新基线（status 为 accepted；变慢为 rejected_holdout，可带 "force": true 强制接受）；可带 "cold": true，用新进程冷启动再核对一遍 |
-| POST /profile | 跑一遍试验负载并分析时间花在哪：引擎进程和 worker 里的 Python 函数（自身时间、累计时间），每个 worker 的 GPU 内核（占 GPU 时间的比例，launched_by 是发出它的算子和 vLLM 代码行，模型文件在前）、按内核时间排的算子表 ops，以及 GPU 忙碌时间 gpu_busy_s。wall_s 是开着分析器的耗时（cProfile 让 Python 慢约一倍），unprofiled_s 是同一负载不开分析器的耗时，和 gpu_busy_s 比才能看出 GPU 有没有在等 CPU。不带候选分析基线，带 diff 或 files 分析候选；可带 workload、rows |
+| POST /profile | 跑一遍试验负载并分析时间花在哪：引擎进程和 worker 里的 Python 函数（自身时间、累计时间），每个 worker 的 GPU 内核（占 GPU 时间的比例，launched_by 是发出它的算子和位置，同一个内核被多处调用时列出前 3 处和各自占比。位置写成"Qwen3Attention.forward > QKVParallelLinear | 代码帧"：先是哪个模型模块的 forward、调用了哪个子模块，再是 vLLM 代码帧（模型文件在前）。torch profiler 只记录每一帧所在函数的定义行，不记录调用行，所以同一个 forward 里的几次投影要靠子模块名区分）、按内核时间排的算子表 ops，以及 GPU 忙碌时间 gpu_busy_s。wall_s 是开着分析器的耗时（cProfile 让 Python 慢约一倍），unprofiled_s 是同一负载不开分析器的耗时，和 gpu_busy_s 比才能看出 GPU 有没有在等 CPU。不带候选分析基线，带 diff 或 files 分析候选；可带 workload、rows |
 | POST /rebaseline | 退回基线代码，重测基线速度和留出负载（GPU 频率漂移时用） |
 | GET /status | 当前基线、参考噪声、启动耗时、评估设置、负载名、时限、基线提交 |
 
@@ -565,6 +565,25 @@ tests/e2e_rsi.py eager / graph / compile（H100 单卡）、tests/e2e_rsi.py eag
 - profile_unprofiled。
 
 tests/e2e_mcp.py 的 11 项和单元测试也都通过。test_native 需要 ninja，登录节点上没有，跳过。
+
+试点 3（Qwen3-8B，A5000 单卡，CUDA Graph，短请求负载：256 × 32→32 和 64 × 256→64，预算 30 分钟）：
+- 8B 在这张卡上参考输出不能完全复现：启动时参考连算两遍，最大差 0.061（0.6B 是 0），在容差 0.1 以内。一次测速约 47 s。
+- 14 次试验，用时 893 s，试验耗时中位数 48 s，等待占 58%。结论：incorrect 6 次、same 5 次、crashed 2 次、rejected 1 次，没有 better，没有接受。89 轮，3.95 美元。又是提前停下，还剩约 10 分钟。
+- agent 这次主攻 GPU 端：
+  - 用已有的 fused_qk_norm_rope 算子，以及自己写的 4 版 Triton 融合内核（qk-norm+RoPE、只融合 qk-norm，尽量对齐 bf16 舍入）。偏差都在 0.10–0.13，刚好超过容差；参考自身的噪声就有 0.061。
+  - 引擎空闲后先攒一小段到达的请求再调度：不变。
+  - 中等 M 的 GEMM 按行拆分：不变，分析显示还是同一个内核。
+  - cuBLASLt：incorrect，留下了进程级设置。leaked_state 检查发现后自动重启了引擎（重启 21 s，检查共 27 s），之后的试验正常。
+- 它的判断：两组负载都是 GPU 瓶颈，GEMM 约 76–79 TFLOPS，decode 接近带宽上限，CPU 时间被异步调度盖住。剩下约 2% 的非 GEMM 内核只要换实现就会改变 bf16 舍入，36 层累积下来超过 0.1。
+
+试点 3 暴露的问题和修改：
+- 过期基线的重测原来放在试验开头，没通过正确性的试验也要先花 47–54 s 重测，3 次重测里 2 次浪费在 incorrect 的试验上。现在只在正确性通过、要测速时才重测。
+- 分析的位置不够细：torch profiler 记录的是每一帧所在函数的定义行，同一个 forward 里的 q/k/v、o_proj 两次 GEMM 都落在同一行（qwen3.py:214），agent 反馈"归因是近似的"。现在位置里带上模块名（profiler 的 with_stack 本来就会记录 nn.Module 边界），例如 Qwen3Attention.forward > QKVParallelLinear、Qwen3Attention.forward > RowParallelLinear、Qwen3MLP.forward > MergedColumnParallelLinear。同一个内核被多处调用时，launched_by 列出前 3 处和各自占比。
+- 没改的：
+  - 容差 0.1 对 8B 偏紧（参考自身噪声 0.061，融合内核 0.10–0.13）。是放宽容差，还是改用"不超过参考噪声的若干倍"，属于评估策略，需要使用者决定。
+  - agent 没有 shell，没法先离线验证内核是否逐位一致，每次数值实验都要占一次试验。
+
+验证（H100 单卡）：tests/e2e_rsi.py eager 和 graph 通过；分析检查现在要求位置里出现 Qwen3Attention.forward > 或 Qwen3MLP.forward > 加 Linear 子模块。
 
 ## 限制
 
