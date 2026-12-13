@@ -286,17 +286,46 @@ def commit(worker: Any, txn_id: str) -> dict:
 
 
 def _recapture(runner: Any) -> float:
+    """Capture the CUDA graphs again, as vLLM does when elastic EP rebuilds
+    them: every graph released and captured into a fresh pool (memory of the
+    old pool can still be held by tensors kept from its captures)."""
     from vllm.v1.worker.workspace import unlock_workspace
 
     t = time.perf_counter()
-    torch.accelerator.synchronize()
-    runner.cudagraph_manager.release_graphs()
-    from vllm.compilation.cuda_graph import CUDAGraphWrapper
-
-    CUDAGraphWrapper.clear_all_graphs()  # torch.compile's piecewise graphs
+    _release_graphs(runner)
     unlock_workspace()
     runner.capture_model()
     return time.perf_counter() - t
+
+
+def _release_graphs(runner: Any) -> None:
+    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphWrapper
+    from vllm.compilation.cuda_graph import CUDAGraphWrapper
+    from vllm.platforms import current_platform
+    from vllm.v1.worker.gpu.cudagraph_utils import CudaGraphManager
+
+    torch.accelerator.synchronize()
+    spec = getattr(runner, "speculator", None)
+    managers = [runner.cudagraph_manager] + [
+        v for v in (vars(spec).values() if spec else ()) if isinstance(v, CudaGraphManager)]
+    managers = [m for m in managers if m is not None]
+    for m in managers:
+        m.release_graphs()
+    wrappers = [*CUDAGraphWrapper._all_instances, *BreakableCUDAGraphWrapper._all_instances]
+    for w in wrappers:
+        w.clear_graphs()
+    gc.collect()
+    torch.accelerator.synchronize()
+    torch.accelerator.empty_cache()
+    platform = type(current_platform)
+    if platform._global_graph_pool is None:
+        return
+    pool = platform._global_graph_pool = current_platform.graph_pool_handle()
+    for m in managers:
+        if m.pool is not None:
+            m.pool = pool
+    for w in wrappers:
+        w.graph_pool = pool
 
 
 def build(worker: Any, txn_id: str) -> dict:
@@ -754,11 +783,29 @@ def _eager_model(runner: Any):
     mods = _compiled_modules(runner)
     for m in mods:
         m.__dict__["do_not_compile"] = True
+    held = module_tensors(runner.get_model())
     try:
         yield
     finally:
+        restore_tensors(held)
         for m in mods:
             m.__dict__["do_not_compile"] = False
+
+
+def module_tensors(model: Any) -> dict:
+    """The tensors the model's modules hold (parameters, buffers, attributes)."""
+    return {(m, k): v for m in model.modules()
+            for d in (m._parameters, m._buffers, m.__dict__)
+            for k, v in d.items() if isinstance(v, torch.Tensor)}
+
+
+def restore_tensors(held: dict) -> None:
+    """Put back tensors an eager forward replaced: the compiled code (which
+    checks no guards) and the captured graphs were built on the old ones (e.g.
+    RotaryEmbedding casts its fp32 cos_sin_cache on its first eager call)."""
+    for (m, k), v in held.items():
+        if getattr(m, k, None) is not v:
+            setattr(m, k, v)
 
 
 def _cannot_recompile(runner: Any, opts: _txn.Options) -> str | None:
@@ -795,7 +842,6 @@ def _recompile(worker: Any, t: _txn.Transaction) -> float:
     """Drop the compiled graphs (kept for a rollback), compile the model with
     the new code and capture the CUDA graphs again. Collective: every rank
     runs the same dummy forwards."""
-    from vllm.compilation.cuda_graph import CUDAGraphWrapper
     from vllm.compilation.wrapper import reset_compile_wrapper
     from vllm.config import set_current_vllm_config
     from vllm.v1.worker.workspace import unlock_workspace
@@ -803,10 +849,7 @@ def _recompile(worker: Any, t: _txn.Transaction) -> float:
     runner = _runner(worker)
     cfg = runner.vllm_config
     tic = time.perf_counter()
-    torch.accelerator.synchronize()
-    if runner.cudagraph_manager is not None:
-        runner.cudagraph_manager.release_graphs()
-    CUDAGraphWrapper.clear_all_graphs()
+    _release_graphs(runner)
     mods = _compiled_modules(runner)
     cc = cfg.compilation_config
     # the compiled code of the previous version lives only here: the compile

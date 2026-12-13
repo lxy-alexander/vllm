@@ -574,3 +574,32 @@ def test_comm_change_reports_collectives(mod):
                for c in report.comm), report.comm
     assert "other: collectives changed (+all_gather)" in report.comm, report.comm
     p.rollback()
+
+
+def test_eager_forward_cannot_replace_module_tensors():
+    """An eager rehearsal must leave the tensors compiled code and captured
+    graphs were built on: RotaryEmbedding casts its fp32 cache on first use."""
+    import torch
+
+    from vllm_hotswap.worker_ops import module_tensors, restore_tensors
+
+    class Rope(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.register_buffer("cache", torch.zeros(4), persistent=False)
+            self.plain = torch.ones(2)
+
+        def forward(self, x):
+            self.cache = self.cache.to(x.dtype)
+            self.plain = self.plain * 2
+            return x
+
+    model = torch.nn.Sequential(Rope())
+    rope = model[0]
+    cache, plain = rope.cache, rope.plain
+    held = module_tensors(model)
+    model(torch.zeros(1, dtype=torch.float16))
+    assert rope.cache.dtype == torch.float16 and rope.plain is not plain
+    restore_tensors(held)
+    assert rope.cache is cache and rope._buffers["cache"] is cache
+    assert rope.plain is plain

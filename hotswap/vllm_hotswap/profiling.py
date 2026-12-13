@@ -107,6 +107,10 @@ def attrib_start(worker: Any) -> dict:
     _STATE["compiled"] = [(m, m.do_not_compile) for m in _compiled_modules(worker)]
     for m, _ in _STATE["compiled"]:
         m.do_not_compile = True
+    if _STATE["compiled"]:
+        from .worker_ops import module_tensors
+
+        _STATE["tensors"] = module_tensors(worker.model_runner.model)
     from torch.profiler import _ExperimentalConfig
 
     # (without verbose the Python stacks of operations stay empty)
@@ -164,6 +168,10 @@ def attrib_stop(worker: Any, rows: int) -> dict:
             m._graphs_captured = captured
         for m, flag in _STATE.pop("compiled", []):
             m.do_not_compile = flag
+        if held := _STATE.pop("tensors", None):
+            from .worker_ops import restore_tensors
+
+            restore_tensors(held)
     ops: dict[tuple, dict] = {}
     by_kernel: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
     total = 0.0
