@@ -57,6 +57,7 @@ import logging
 import math
 import os
 import random
+import re
 import subprocess
 import tempfile
 import threading
@@ -260,6 +261,7 @@ class Runtime:
         #: The candidate (trial id) whose engine arguments or startup-time
         #: code the live process was started with; None: the baseline's.
         self._proc: str | None = None
+        self.llm = None
         t = time.perf_counter()
         self._start_engine()
         self.timings["startup_s"] = time.perf_counter() - t
@@ -321,8 +323,24 @@ class Runtime:
 
         from .client import watch_engine_death
 
-        self.llm = LLM(self.model, **(self.llm_kwargs if kwargs is None else kwargs))
+        mark = _stderr_offset()
+        try:
+            self.llm = LLM(self.model, **(self.llm_kwargs if kwargs is None else kwargs))
+        except Exception as e:
+            # the cause is only in the engine process's log
+            if cause := _engine_errors(mark):
+                raise RuntimeError(f"{cause}\n({type(e).__name__}: {e})") from e
+            raise
         watch_engine_death(self.llm.llm_engine.engine_core)
+
+    @contextlib.contextmanager
+    def _engine_lock(self):
+        """The lock, with an engine running (an earlier start may have failed)."""
+        with self.lock:
+            if self.llm is None:
+                self._restore()
+                self._restart("no engine is running")
+            yield
 
     def _restart(self, why: str, kwargs: dict | None = None,
                  owner: str | None = None, fresh_compile: bool = False) -> float:
@@ -332,11 +350,13 @@ class Runtime:
         logger.warning("rsi: restarting the engine: %s", why)
         self._disarm()  # the restart itself is not the candidate's time
         t = time.perf_counter()
-        try:
-            self.llm.llm_engine.engine_core.shutdown()
-        except Exception:
-            logger.exception("rsi: shutting down the old engine")
-        del self.llm
+        old, self.llm = self.llm, None
+        if old is not None:
+            try:
+                old.llm_engine.engine_core.shutdown()
+            except Exception:
+                logger.exception("rsi: shutting down the old engine")
+            del old
         import gc
 
         gc.collect()
@@ -659,7 +679,7 @@ class Runtime:
     def preview(self, candidate: dict) -> dict:
         """What applying the candidate would take (no GPU work, nothing
         applied): the predicted action and the changed modules."""
-        with self.lock:
+        with self._engine_lock():
             files = self._files_of(candidate)
             self._put(files)
             try:
@@ -688,7 +708,7 @@ class Runtime:
         """
         if expect not in ("same", "any"):
             raise CandidateError(f"expect must be 'same' or 'any': {expect!r}")
-        with self.lock:
+        with self._engine_lock():
             tid = uuid.uuid4().hex[:10]
             res: dict[str, Any] = {"id": tid, "label": label, "time": _now(),
                                    "expect": expect, **self._started()}
@@ -896,7 +916,7 @@ class Runtime:
         check it generates the same greedy tokens as this engine (catches
         state the hot reload kept from the old code; tens of seconds, and the
         GPU must fit a second engine)."""
-        with self.lock:
+        with self._engine_lock():
             tr = self.trials.get(trial_id)
             if tr is None:
                 raise CandidateError(f"unknown trial {trial_id}")
@@ -1024,7 +1044,7 @@ class Runtime:
         engine-core process and on the workers, GPU kernels per worker, each
         with the operation and vLLM line that launched it, and the operations
         ranked by the GPU time of their kernels."""
-        with self.lock:
+        with self._engine_lock():
             names = [w["name"] for w, _ in self._workloads]
             name = workload or names[0]
             if name not in names:
@@ -1089,7 +1109,7 @@ class Runtime:
     def rebaseline(self) -> dict:
         """Measure the baseline speed again (GPU clocks drift): goes back to
         the baseline code first."""
-        with self.lock:
+        with self._engine_lock():
             self._restore()
             r = self._to_base()
             self._set_base(self._measure())
@@ -1111,7 +1131,6 @@ class Runtime:
                 "workloads": [w["name"] for w, _ in self._workloads],
                 "timings": {k: round(v, 3) for k, v in self.timings.items()},
                 "reference_noise": self.reference_noise,
-                "baseline_files_touched": sorted(self.baseline),
                 "base_perf": {k: {"median_s": round(v["median_s"], 5),
                                   "noise": round(v["noise"], 4)}
                               for k, v in self.base_perf.items()},
@@ -1126,10 +1145,30 @@ class Runtime:
     def close(self) -> None:
         with self.lock:
             self._restore()
-            try:
+            with contextlib.suppress(Exception):
                 self.llm.llm_engine.engine_core.shutdown()
-            except Exception:
-                pass
+
+
+def _stderr_offset() -> int | None:
+    """Where this process's stderr file ends: engine processes log there."""
+    try:
+        return os.lseek(2, 0, os.SEEK_END) if os.path.isfile("/proc/self/fd/2") else None
+    except OSError:
+        return None
+
+
+def _engine_errors(mark: int | None, limit: int = 1500) -> str:
+    """The error lines engine processes logged to stderr since `mark`: the
+    root cause of a failed start is only there."""
+    if mark is None:
+        return ""
+    with open("/proc/self/fd/2", "rb") as f:
+        f.seek(mark)
+        lines = f.read(8 << 20).decode(errors="replace").splitlines()
+    errs = [ln.split("] ", 1)[-1] if "] " in ln else ln for ln in lines
+            if ln.startswith("(EngineCore") and " ERROR " in ln]
+    causes = [ln for ln in errs if re.match(r"[\w.]+(Error|Exception)\b", ln)]
+    return "\n".join(causes[-3:] or errs[-10:])[-limit:]
 
 
 def _requests(specs: list[dict], rng: random.Random, vocab: int) -> list:

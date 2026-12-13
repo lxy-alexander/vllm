@@ -332,7 +332,17 @@ def main():
                       perf=False, label="restart")
         checks["restart_trial"] = (rr["reload"].get("action") == "restart"
                                    and rr["correctness"]["pass"] and "notes" not in rr)
-        rs += [ra, rn, ra2, rn2, rr]
+        # 14. engine arguments the engine cannot start with: the engine
+        #     process's error comes back, and the baseline keeps working
+        rf = rt.trial({"llm": {"kv_cache_memory_bytes": 1}}, label="no-start")
+        out["no_start"] = {k: rf.get(k) for k in ("verdict", "reload")}
+        errs = " ".join(rf["reload"].get("errors", []))
+        rb2 = rt.trial({"files": {SCHED: slow}}, perf=False, label="after-no-start")
+        checks["engine_no_start"] = (rf["verdict"] == "crashed"
+                                     and rf["reload"]["status"] == "rolled_back"
+                                     and "(RuntimeError: Engine core initialization" in errs
+                                     and rb2["correctness"]["pass"])
+        rs += [ra, rn, ra2, rn2, rr, rf, rb2]
         out["timings"] = {r["label"]: r["timings"] for r in rs}
     finally:
         rt.close()
