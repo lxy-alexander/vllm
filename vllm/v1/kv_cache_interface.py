@@ -1111,10 +1111,11 @@ class KVCacheConfig:
             for pool_id in self.block_pool_ids
         )
 
-    def num_blocks_of(self, tensor: KVCacheTensor) -> int:
-        """Number of blocks addressable by the pool backing `tensor`."""
-        pool_id = self.host_pool_id if tensor.host_resident else tensor.pool_id
-        return self.pool_num_blocks(pool_id)
+    def num_blocks_of(self, item: KVCacheTensor | KVCacheGroup) -> int:
+        """Number of blocks in the pool backing a KV cache tensor or group."""
+        return self.pool_num_blocks(
+            self.host_pool_id if item.host_resident else item.pool_id
+        )
 
     @property
     def has_mamba_layers(self) -> bool:

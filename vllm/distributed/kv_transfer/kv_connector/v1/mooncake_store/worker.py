@@ -2356,7 +2356,7 @@ class MooncakeStoreWorker:
                     )
                 if not group.host_resident:
                     self._device_regions[addr] = length
-            num_blocks = self._kv_cache_config.pool_num_blocks(int(group.host_resident))
+            num_blocks = self._kv_cache_config.num_blocks_of(group)
             db.store_layout.register_kv_caches(
                 group_tensors, num_blocks, layer_names=layer_names
             )

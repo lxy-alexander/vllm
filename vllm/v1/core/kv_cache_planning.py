@@ -941,7 +941,7 @@ def _get_packed_kv_cache_groups(
                 )
             )
 
-    return _assign_small_state_pool(vllm_config, groups, layer_configs)
+    return groups
 
 
 def _assign_small_state_pool(
@@ -959,16 +959,9 @@ def _assign_small_state_pool(
     """
     if (
         len(groups) <= 1
-        or getattr(
-            getattr(vllm_config, "scheduler_config", None),
-            "disable_hybrid_kv_cache_manager",
-            False,
-        )
-        or getattr(vllm_config, "kv_transfer_config", None) is not None
-        or getattr(
-            getattr(vllm_config, "attention_config", None), "hisparse_config", None
-        )
-        is not None
+        or vllm_config.scheduler_config.disable_hybrid_kv_cache_manager
+        or vllm_config.kv_transfer_config is not None
+        or vllm_config.attention_config.hisparse_config is not None
     ):
         return groups
 
@@ -1117,7 +1110,7 @@ def get_kv_cache_groups(
             KVCacheGroup.from_layers({name: layer_configs[name]})
             for name in hidden_specs
         ]
-        return packed_groups
+        return _assign_small_state_pool(vllm_config, packed_groups, layer_configs)
 
     # Prefer preserving each layer's cache semantics. If physical pages cannot
     # be unified, try a supported allocation-only fallback before failing.

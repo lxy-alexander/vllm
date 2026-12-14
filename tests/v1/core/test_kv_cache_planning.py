@@ -1566,6 +1566,8 @@ def _grouping_config():
         scheduler_config=SimpleNamespace(disable_hybrid_kv_cache_manager=False),
         speculative_config=None,
         cache_config=cache_config,
+        kv_transfer_config=None,
+        attention_config=SimpleNamespace(hisparse_config=None),
     )
 
 
