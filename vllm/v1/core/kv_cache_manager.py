@@ -585,7 +585,7 @@ class KVCacheManager:
             # First check whether the full request sequence fits.
             full_num_tokens = min(request.num_tokens, self.max_model_len)
 
-            num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
+            needed_per_pool = self.coordinator.get_num_blocks_to_allocate_per_pool(
                 request_id=request.request_id,
                 num_tokens=full_num_tokens,
                 new_computed_blocks=new_computed_block_list,
@@ -597,6 +597,14 @@ class KVCacheManager:
                 prefill_end=prefill_end,
                 num_prompt_tokens=request.num_prompt_tokens,
             )
+            for pool_id, needed in needed_per_pool.items():
+                if (
+                    pool_id > 0
+                    and needed
+                    > self.coordinator.block_pools[pool_id].get_num_free_blocks()
+                ):
+                    return None
+            num_blocks_to_allocate = needed_per_pool.get(0, 0)
             required_blocks = num_blocks_to_allocate + watermark_blocks
             full_sequence_shortfall = (
                 required_blocks - self.block_pool.get_num_free_blocks()
@@ -624,7 +632,7 @@ class KVCacheManager:
             num_prompt_tokens=request.num_prompt_tokens,
         )
 
-        num_blocks_to_allocate = self.coordinator.get_num_blocks_to_allocate(
+        needed_per_pool = self.coordinator.get_num_blocks_to_allocate_per_pool(
             request_id=request.request_id,
             num_tokens=num_tokens_need_slot,
             new_computed_blocks=new_computed_block_list,
@@ -636,6 +644,13 @@ class KVCacheManager:
             prefill_end=prefill_end,
             num_prompt_tokens=request.num_prompt_tokens,
         )
+        for pool_id, needed in needed_per_pool.items():
+            if (
+                pool_id > 0
+                and needed > self.coordinator.block_pools[pool_id].get_num_free_blocks()
+            ):
+                return None
+        num_blocks_to_allocate = needed_per_pool.get(0, 0)
 
         # Keep `reserved_blocks` free for other in-flight sequences, and an
         # additional watermark of headroom for waiting/preempted admissions.
@@ -907,10 +922,15 @@ class KVCacheManager:
         return self.create_kv_cache_blocks(tuple(truncated))
 
     def take_new_block_ids(self) -> list[int]:
-        """Drain and return new attention block IDs for zeroing."""
+        """Drain and return new attention block IDs for zeroing (pool 0)."""
         ids: list[int] = []
         for mgr in self.coordinator.single_type_managers:
-            ids.extend(mgr.take_new_block_ids())
+            drained = mgr.take_new_block_ids()
+            if drained:
+                assert mgr.block_pool is self.block_pool, (
+                    "Only pool-0 groups may record block IDs for zeroing."
+                )
+                ids.extend(drained)
         return ids
 
     def record_blocks_for_zeroing(self, request_id: str, start_token: int) -> None:

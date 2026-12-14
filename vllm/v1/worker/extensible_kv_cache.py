@@ -108,7 +108,7 @@ class ExtensibleKVCache:
         tensors = [
             tensor
             for tensor in kv_cache_config.kv_cache_tensors
-            if not tensor.host_resident
+            if not tensor.host_resident and tensor.pool_id == 0
         ]
         assert tensors, "Extensible KV cache requires at least one KV cache tensor."
         sizes = {tensor.size for tensor in tensors}
@@ -252,7 +252,7 @@ class ExtensibleKVCache:
         assert kv_cache_config.num_blocks == self.num_committed_blocks
         kv_caches: dict[str, torch.Tensor] = {}
         for tensor in kv_cache_config.kv_cache_tensors:
-            if tensor.host_resident:
+            if tensor.host_resident or tensor.pool_id > 0:
                 continue
             group_id, spec = layer_spec_for_tensor(kv_cache_config, tensor)
             if not spec.has_layer_views:
@@ -352,14 +352,16 @@ class ExtensibleKVCache:
         """
         size = num_blocks * self.bytes_per_block
         tensors = [
-            tensor if tensor.host_resident else replace(tensor, size=size)
+            tensor
+            if tensor.host_resident or tensor.pool_id > 0
+            else replace(tensor, size=size)
             for tensor in kv_cache_config.kv_cache_tensors
         ]
         if layout.is_block_outermost:
             return tensors
         committed: list[KVCacheTensor] = []
         for tensor in tensors:
-            if tensor.host_resident:
+            if tensor.host_resident or tensor.pool_id > 0:
                 committed.append(tensor)
                 continue
             _, spec = layer_spec_for_tensor(kv_cache_config, tensor)
@@ -492,11 +494,12 @@ def pad_kv_cache_segments(
         return kv_cache_config
     num_blocks = kv_cache_config.num_blocks
     tensors = kv_cache_config.kv_cache_tensors
-    assert all(t.layer_stride == num_blocks * t.block_stride for t in tensors)
-    # Cache groups alias each other's layer regions.
+    pool0_tensors = [t for t in tensors if not t.host_resident and t.pool_id == 0]
+    assert all(t.layer_stride == num_blocks * t.block_stride for t in pool0_tensors)
+    # Cache groups alias each other's layer regions within pool 0.
     regions = {
         tensor.offset + layer_idx * tensor.layer_stride: tensor.layer_stride
-        for tensor in tensors
+        for tensor in pool0_tensors
         for layer_idx in range(len(tensor.layers))
     }
     padded_offsets: dict[int, int] = {}
@@ -508,7 +511,9 @@ def pad_kv_cache_segments(
         padded_end += round_up(regions[offset], granule)
     padded = copy.copy(kv_cache_config)
     padded.kv_cache_tensors = [
-        replace(
+        tensor
+        if tensor.host_resident or tensor.pool_id > 0
+        else replace(
             tensor,
             size=padded_end,
             offset=padded_offsets[tensor.offset],
@@ -607,16 +612,16 @@ def extend_kv_cache(
             + getattr(runner.speculator, "attn_groups", [])
             for group in groups
         ]
-        # Host-resident layers do not move: they stay bound as at allocation,
-        # and their views resolve the layers sharing their KV.
-        host_resident_layers: set[str] = set()
+        # Host-resident and extra-pool layers do not move: they stay bound as at
+        # allocation, and their views resolve the layers sharing their KV.
+        fixed_layers: set[str] = set()
         for tensor in runner.kv_cache_config.kv_cache_tensors:
-            if tensor.host_resident:
-                host_resident_layers.update(tensor.layers)
+            if tensor.host_resident or tensor.pool_id > 0:
+                fixed_layers.update(tensor.layers)
         layers_to_rebind = {
             name: layer
             for name, layer in forward_context.items()
-            if name not in host_resident_layers
+            if name not in fixed_layers
         }
         runner.kv_caches_by_layer = bind_kv_caches(
             runner.kv_caches_by_layer | committed,

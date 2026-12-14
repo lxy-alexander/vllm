@@ -7,6 +7,7 @@ import hashlib
 import math
 import os
 import weakref
+from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from typing import (
@@ -1154,21 +1155,17 @@ def get_max_concurrency_for_kv_cache_config(
 
     Host groups use a separate pool; the smaller concurrency limit applies.
     """
-    num_blocks_per_request = 0
-    host_blocks_per_request = 0
-    for group in kv_cache_config.kv_cache_groups:
-        required = group.max_allocated_blocks_per_request(vllm_config)
-        if group.host_resident:
-            host_blocks_per_request += required
-        else:
-            num_blocks_per_request += required
-    limits = [kv_cache_config.num_blocks / num_blocks_per_request]
-    if host_blocks_per_request:
-        assert kv_cache_config.hisparse_host_num_blocks is not None
-        limits.append(
-            kv_cache_config.hisparse_host_num_blocks / host_blocks_per_request
-        )
-    return min(limits)
+    blocks_per_pool: defaultdict[int, int] = defaultdict(int)
+    for pool_id, group in zip(
+        kv_cache_config.block_pool_ids, kv_cache_config.kv_cache_groups
+    ):
+        blocks_per_pool[pool_id] += group.max_allocated_blocks_per_request(vllm_config)
+    limits = [
+        kv_cache_config.pool_num_blocks(pool_id) / required
+        for pool_id, required in blocks_per_pool.items()
+        if required > 0
+    ]
+    return min(limits, default=float("inf"))
 
 
 def generate_scheduler_kv_cache_config(
@@ -1177,6 +1174,10 @@ def generate_scheduler_kv_cache_config(
     """Generate the KV cache configuration for the scheduler."""
     assert all(
         [cfg.num_blocks == kv_cache_configs[0].num_blocks for cfg in kv_cache_configs]
+    )
+    assert all(
+        cfg.extra_pool_num_blocks == kv_cache_configs[0].extra_pool_num_blocks
+        for cfg in kv_cache_configs
     )
     assert all(
         cfg.hisparse_host_num_blocks == kv_cache_configs[0].hisparse_host_num_blocks

@@ -2731,3 +2731,158 @@ def test_shrink_kv_cache_configs_leaves_host_resident_tensors():
     assert config.num_blocks == 10
     assert config.kv_cache_tensors[0] == host_tensor
     assert config.kv_cache_tensors[1].size == 2 * spec.page_size_bytes * 10
+
+
+def test_small_mamba_group_uses_dedicated_pool():
+    """Small MambaSpec groups (such as PLE) get pool_id=1 even with TP>1."""
+    from vllm.v1.worker.utils import allocate_kv_cache
+
+    block_size = 64
+    full_spec = AttentionSpec(
+        block_size=block_size,
+        num_kv_heads=8,
+        head_size=128,
+        dtype=torch.bfloat16,
+    )
+    gdn_spec = MambaSpec(
+        block_size=block_size,
+        shapes=((256, 128),),
+        dtypes=(torch.float32,),
+        tp_replicated=False,
+    )
+    ple_spec = MambaSpec(
+        block_size=block_size,
+        shapes=((32, 16),),
+        dtypes=(torch.bfloat16,),
+        tp_replicated=True,
+    )
+    layer_configs = {
+        "layer.0.attn": full_layer(full_spec),
+        "layer.1.gdn": mamba_layer(gdn_spec),
+        "layer.2.gdn": mamba_layer(gdn_spec),
+        "layer.3.ple": mamba_layer(ple_spec),
+    }
+
+    vllm_config = VllmConfig(
+        model_config=ModelConfig(max_model_len=block_size * 8),
+    )
+    vllm_config.scheduler_config.max_num_seqs = 16
+    vllm_config.cache_config.kv_cache_layout = "BLNHC"
+    vllm_config.parallel_config.tensor_parallel_size = 4
+
+    groups = get_kv_cache_groups(vllm_config, layer_configs)
+    ple_group = next(g for g in groups if g.layer_names == ["layer.3.ple"])
+    assert ple_group.pool_id == 1
+    assert ple_group.kv_cache_specs["layer.3.ple"].page_size_padded is None
+    assert all(g.pool_id == 0 for g in groups if g is not ple_group)
+
+    avail = 32 * 1024 * 1024
+    configs = kv_cache_planning.get_kv_cache_configs(
+        vllm_config, [layer_configs], [avail], groups
+    )
+    cfg = configs[0]
+    assert 1 in cfg.extra_pool_num_blocks
+    assert cfg.pool_num_blocks(1) == cfg.extra_pool_num_blocks[1]
+    assert cfg.block_pool_ids == tuple(g.pool_id for g in cfg.kv_cache_groups)
+
+    pool0_tensors = [t for t in cfg.kv_cache_tensors if t.pool_id == 0]
+    pool1_tensors = [t for t in cfg.kv_cache_tensors if t.pool_id == 1]
+    assert len({t.size for t in pool0_tensors}) == 1
+    assert len({t.size for t in pool1_tensors}) == 1
+    assert pool1_tensors[0].size == cfg.pool_num_blocks(1) * ple_spec.page_size_bytes
+
+    # allocate_kv_cache allocates independent backing buffers per pool_id.
+    views = allocate_kv_cache(
+        cfg,
+        torch.device("cpu"),
+        vllm_config.cache_config.get_resolved_kv_cache_layout(),
+    )
+    assert set(views) == set(layer_configs)
+    assert views["layer.3.ple"].untyped_storage().data_ptr() != (
+        views["layer.0.attn"].untyped_storage().data_ptr()
+    )
+
+    # Shrinking pool 0 leaves pool 1 intact.
+    old_p1_size = pool1_tensors[0].size
+    old_p0_blocks = cfg.num_blocks
+    kv_cache_planning.shrink_kv_cache_configs(vllm_config, [cfg], old_p0_blocks - 2)
+    assert cfg.num_blocks == old_p0_blocks - 2
+    assert next(t for t in cfg.kv_cache_tensors if t.pool_id == 1).size == old_p1_size
+
+
+def test_multi_pool_coordinator_and_prefix_cache():
+    """Coordinator manages separate BlockPools and prefix lookup per pool_id."""
+    from vllm.sampling_params import SamplingParams
+    from vllm.utils.hashing import sha256
+    from vllm.v1.core.kv_cache_manager import KVCacheManager
+    from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+    from vllm.v1.request import Request
+
+    block_size = 16
+    init_none_hash(sha256)
+    attn_spec = AttentionSpec(
+        block_size=block_size, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+    )
+    ple_spec = MambaSpec(
+        block_size=block_size, shapes=((32, 16),), dtypes=(torch.bfloat16,)
+    )
+    groups = [
+        KVCacheGroup.from_layers({"layer.0.attn": full_layer(attn_spec)}, pool_id=0),
+        KVCacheGroup.from_layers(
+            {
+                "layer.1.ple": mamba_layer(
+                    ple_spec, enable_prefix_caching=True, num_speculative_blocks=0
+                )
+            },
+            pool_id=1,
+        ),
+    ]
+    cfg = KVCacheConfig(
+        num_blocks=10,
+        kv_cache_tensors=[],
+        kv_cache_groups=groups,
+        extra_pool_num_blocks={1: 3},  # null block + 2 usable blocks
+    )
+    manager = KVCacheManager(
+        kv_cache_config=cfg,
+        max_model_len=block_size * 4,
+        scheduler_block_size=block_size,
+        hash_block_size=block_size,
+        enable_caching=True,
+    )
+    assert manager.coordinator.block_pools[0] is not manager.coordinator.block_pools[1]
+    assert len(prefix_lookup_groups(groups)) == 2
+    hasher = get_request_block_hasher(block_size, sha256)
+
+    def make_req(req_id: str, tokens: list[int]) -> Request:
+        return Request(
+            request_id=req_id,
+            prompt_token_ids=tokens,
+            sampling_params=SamplingParams(max_tokens=16),
+            pooling_params=None,
+            block_hasher=hasher,
+        )
+
+    r1 = make_req("r1", list(range(block_size * 2)))
+    r2 = make_req("r2", list(range(100, 100 + block_size * 2)))
+    r3 = make_req("r3", list(range(200, 200 + block_size * 2)))
+    assert manager.allocate_slots(r1, block_size * 2) is not None
+    assert manager.allocate_slots(r2, block_size * 2) is not None
+    # Pool 1 now has 0 free blocks, so r3 must be deferred without consuming pool 0.
+    free_p0_before = manager.block_pool.get_num_free_blocks()
+    assert manager.allocate_slots(r3, block_size * 2) is None
+    assert manager.block_pool.get_num_free_blocks() == free_p0_before
+
+    # Free r1; r1_hit (sharing r1's 2-block prompt + 1 new token) should hit
+    # cached blocks in both pool 0 and pool 1.
+    manager.free(r1)
+    r1_hit = make_req("r1_hit", list(range(block_size * 2)) + [999])
+    hits, num_cached, _ = manager.get_computed_blocks(r1_hit)
+    assert num_cached == block_size * 2
+    assert len(hits.blocks[0]) == 2
+    assert len(hits.blocks[1]) == 2
+    assert hits.blocks[1][0].is_null
+    assert hits.blocks[1][1].block_id == 1
+    # Only pool 0 attention blocks should be returned for zeroing.
+    drained = manager.take_new_block_ids()
+    assert all(0 < bid < 10 for bid in drained)

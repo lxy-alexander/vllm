@@ -764,6 +764,7 @@ class KVCacheTensor:
     block_stride: int
     offset: int = 0  # byte offset of layers[0]'s block 0
     host_resident: bool = False
+    pool_id: int = 0
 
 
 class KVCacheGroupRole(StrEnum):
@@ -810,8 +811,10 @@ class KVCacheGroup:
     block_size: int
     # Whether DCP shards the group's token positions across ranks
     dcp_sharded: bool = False
-    # Host groups use the dedicated HiSparse pool; others share the device pool.
+    # Host groups use the dedicated HiSparse pool; device groups default to
+    # pool 0 and small-state groups may use a dedicated device pool (> 0).
     host_resident: bool = False
+    pool_id: int = 0
     # Whether this group is part of the externally transferable KV state.
     # Ephemeral accelerator-side replicas are rebuilt from their transferable
     # source group after a connector load.
@@ -932,7 +935,13 @@ def prefix_lookup_groups(
     for i, g in enumerate(groups):
         if not g.prefix_cacheable:
             continue
-        key = (g.manager_config, g.block_size, g.dcp_sharded)
+        key = (
+            g.manager_config,
+            g.block_size,
+            g.dcp_sharded,
+            g.host_resident,
+            g.pool_id,
+        )
         lookup = lookups.setdefault(
             key, PrefixLookupGroup(g.manager_config, g.block_size, [])
         )
@@ -981,6 +990,9 @@ class KVCacheConfig:
 
     hisparse_shared_host_pool: bool = False
     """Whether local TP ranks share one physical HiSparse host pool."""
+
+    extra_pool_num_blocks: dict[int, int] = field(default_factory=dict)
+    """Block counts for additional device pools keyed by `pool_id > 0`."""
 
     kv_tp_replicas: int = 1
     """Consecutive TP ranks holding identical KV for every layer (1: none)."""
@@ -1061,18 +1073,33 @@ class KVCacheConfig:
             if group.host_resident
         )
 
+    @property
+    def host_pool_id(self) -> int:
+        """Pool ID assigned to host-resident groups."""
+        return max(self.extra_pool_num_blocks, default=0) + 1
+
+    @property
+    def device_pool_ids(self) -> tuple[int, ...]:
+        """Ordered device pool IDs, always starting with pool 0."""
+        return (0, *sorted(self.extra_pool_num_blocks))
+
     @cached_property
     def block_pool_ids(self) -> tuple[int, ...]:
         """Block pool each cache group indexes; pool 0 holds `num_blocks`.
 
         Block IDs are unique within a pool, not across pools.
         """
-        return tuple(int(group.host_resident) for group in self.kv_cache_groups)
+        return tuple(
+            self.host_pool_id if group.host_resident else group.pool_id
+            for group in self.kv_cache_groups
+        )
 
     def pool_num_blocks(self, pool_id: int) -> int:
         """Number of blocks in pool `pool_id`, null block included."""
         if pool_id == 0:
             return self.num_blocks
+        if pool_id in self.extra_pool_num_blocks:
+            return self.extra_pool_num_blocks[pool_id]
         assert self.hisparse_host_num_blocks is not None
         return self.hisparse_host_num_blocks
 
@@ -1086,7 +1113,8 @@ class KVCacheConfig:
 
     def num_blocks_of(self, tensor: KVCacheTensor) -> int:
         """Number of blocks addressable by the pool backing `tensor`."""
-        return self.pool_num_blocks(int(tensor.host_resident))
+        pool_id = self.host_pool_id if tensor.host_resident else tensor.pool_id
+        return self.pool_num_blocks(pool_id)
 
     @property
     def has_mamba_layers(self) -> bool:

@@ -166,11 +166,17 @@ def _bucket_layers(
 
 
 def _pool_bytes_per_block(
-    vllm_config: VllmConfig, kv_cache_groups: list[KVCacheGroup]
+    vllm_config: VllmConfig,
+    kv_cache_groups: list[KVCacheGroup],
+    pool_id: int = 0,
 ) -> int:
-    """Bytes consumed by one block in the worker's shared device KV cache pool."""
+    """Bytes consumed by one block in `pool_id` of the worker's device KV cache."""
     return _get_kv_cache_bytes_per_block(
-        [group for group in kv_cache_groups if not group.host_resident],
+        [
+            group
+            for group in kv_cache_groups
+            if not group.host_resident and group.pool_id == pool_id
+        ],
         vllm_config.cache_config.get_resolved_kv_cache_layout(),
     )
 
@@ -199,7 +205,9 @@ def _pool_bytes_per_block_from_builder(
         vllm_config, kv_cache_groups, num_blocks=1
     )
     backing_sizes = {
-        tensor.size for tensor in probe.kv_cache_tensors if not tensor.host_resident
+        tensor.size
+        for tensor in probe.kv_cache_tensors
+        if not tensor.host_resident and tensor.pool_id == 0
     }
     if len(backing_sizes) != 1:
         raise ValueError(
@@ -526,34 +534,14 @@ def validate_kv_cache_layout(
         )
 
 
-def get_kv_cache_config_from_groups(
-    vllm_config: VllmConfig,
-    kv_cache_groups: list[KVCacheGroup],
+def _build_pool_kv_cache_tensors(
+    pool_groups: list[KVCacheGroup],
     num_blocks: int,
-) -> KVCacheConfig:
-    """Materialize KV cache tensors for `kv_cache_groups` and exactly
-    `num_blocks` blocks."""
-    if len(kv_cache_groups) == 0:
-        # Attention free models do not have KV cache.
-        # Return num_blocks=1 as BlockPool always needs a null_block.
-        return KVCacheConfig(
-            num_blocks=1,
-            kv_cache_tensors=[],
-            kv_cache_groups=kv_cache_groups,
-            prefix_cache_retention_interval=(
-                vllm_config.cache_config.prefix_cache_retention_interval
-            ),
-        )
-
-    if vllm_config.attention_config.hisparse_config is not None:
-        host_budget = get_hisparse_host_pool_bytes(vllm_config)
-        return get_hisparse_kv_cache_config(
-            vllm_config, kv_cache_groups, num_blocks, host_budget
-        )
-
-    layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
-    validate_kv_cache_layout(layout, kv_cache_groups)
-    bytes_per_block = _get_kv_cache_bytes_per_block(kv_cache_groups, layout)
+    layout: KVCacheLayout,
+    pool_id: int,
+) -> list[KVCacheTensor]:
+    """Place all groups belonging to one device pool into a single backing size."""
+    bytes_per_block = _get_kv_cache_bytes_per_block(pool_groups, layout)
     interleaved_block_stride = bytes_per_block if layout.is_block_outermost else None
     size = bytes_per_block * num_blocks
 
@@ -568,8 +556,8 @@ def get_kv_cache_config_from_groups(
     # group 0: | A [ blk 0 | blk 1 | ... ] | B [ blk 0 | blk 1 | ... ] |
     # group 1: | C [ blk 0 | blk 1 | ... ] | D [ blk 0 | blk 1 | ... ] |
 
-    kv_cache_tensors = []
-    for group in kv_cache_groups:
+    kv_cache_tensors: list[KVCacheTensor] = []
+    for group in pool_groups:
         byte_offset = 0
         for spec, layer_names in _group_layers_by_spec(group).items():
             block_stride = interleaved_block_stride
@@ -591,12 +579,66 @@ def get_kv_cache_config_from_groups(
                     layer_stride=layer_stride,
                     block_stride=block_stride,
                     offset=byte_offset,
+                    pool_id=pool_id,
                 )
             )
             # Block-outer layers share each block; layer-outer ones own regions.
             byte_offset += len(layer_names) * (
                 spec.page_size_bytes if layout.is_block_outermost else layer_stride
             )
+    return kv_cache_tensors
+
+
+def get_kv_cache_config_from_groups(
+    vllm_config: VllmConfig,
+    kv_cache_groups: list[KVCacheGroup],
+    num_blocks: int,
+    extra_pool_num_blocks: dict[int, int] | None = None,
+) -> KVCacheConfig:
+    """Materialize KV cache tensors for `kv_cache_groups` and exactly
+    `num_blocks` blocks in pool 0."""
+    if len(kv_cache_groups) == 0:
+        # Attention free models do not have KV cache.
+        # Return num_blocks=1 as BlockPool always needs a null_block.
+        return KVCacheConfig(
+            num_blocks=1,
+            kv_cache_tensors=[],
+            kv_cache_groups=kv_cache_groups,
+            prefix_cache_retention_interval=(
+                vllm_config.cache_config.prefix_cache_retention_interval
+            ),
+        )
+
+    if vllm_config.attention_config.hisparse_config is not None:
+        host_budget = get_hisparse_host_pool_bytes(vllm_config)
+        return get_hisparse_kv_cache_config(
+            vllm_config, kv_cache_groups, num_blocks, host_budget
+        )
+
+    layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+    groups_by_pool: defaultdict[int, list[KVCacheGroup]] = defaultdict(list)
+    for group in kv_cache_groups:
+        assert not group.host_resident
+        groups_by_pool[group.pool_id].append(group)
+
+    resolved_extra_pools: dict[int, int] = {}
+    kv_cache_tensors: list[KVCacheTensor] = []
+    for pool_id in sorted(groups_by_pool):
+        pool_groups = groups_by_pool[pool_id]
+        validate_kv_cache_layout(layout, pool_groups)
+        if pool_id == 0:
+            pool_blocks = num_blocks
+        else:
+            pool_blocks = (
+                extra_pool_num_blocks[pool_id]
+                if extra_pool_num_blocks is not None
+                and pool_id in extra_pool_num_blocks
+                else num_blocks
+            )
+            resolved_extra_pools[pool_id] = pool_blocks
+        kv_cache_tensors.extend(
+            _build_pool_kv_cache_tensors(pool_groups, pool_blocks, layout, pool_id)
+        )
 
     return KVCacheConfig(
         num_blocks=num_blocks,
@@ -605,6 +647,7 @@ def get_kv_cache_config_from_groups(
         prefix_cache_retention_interval=(
             vllm_config.cache_config.prefix_cache_retention_interval
         ),
+        extra_pool_num_blocks=resolved_extra_pools,
     )
 
 
@@ -898,7 +941,87 @@ def _get_packed_kv_cache_groups(
                 )
             )
 
-    return groups
+    return _assign_small_state_pool(vllm_config, groups, layer_configs)
+
+
+def _assign_small_state_pool(
+    vllm_config: VllmConfig,
+    groups: list[KVCacheGroup],
+    layer_configs: dict[str, KVCacheLayerConfig],
+) -> list[KVCacheGroup]:
+    """Move small fixed-size MambaSpec groups to their own device pool (`pool_id=1`).
+
+    Every block in pool 0 is as wide as the widest group, so a small MambaSpec
+    group (such as PLE or ShortConv) would otherwise reserve full pool-0 blocks
+    per request (plus one per speculative token). Placing it in pool 1 avoids
+    cross-group padding regardless of TP sharding or whether another Mamba host
+    group exists.
+    """
+    if (
+        len(groups) <= 1
+        or getattr(
+            getattr(vllm_config, "scheduler_config", None),
+            "disable_hybrid_kv_cache_manager",
+            False,
+        )
+        or getattr(vllm_config, "kv_transfer_config", None) is not None
+        or getattr(
+            getattr(vllm_config, "attention_config", None), "hisparse_config", None
+        )
+        is not None
+    ):
+        return groups
+
+    device_groups = [g for g in groups if not g.host_resident and g.pool_id == 0]
+    if len(device_groups) <= 1:
+        return groups
+
+    def unpadded_mamba_layers(
+        group: KVCacheGroup,
+    ) -> dict[str, KVCacheLayerConfig] | None:
+        if not issubclass(group.manager_cls, MambaManager):
+            return None
+        if not all(
+            isinstance(spec, MambaSpec) for spec in group.kv_cache_specs.values()
+        ):
+            return None
+        out: dict[str, KVCacheLayerConfig] = {}
+        for name in group.layer_names:
+            lc = layer_configs[name]
+            out[name] = replace(lc, spec=replace(lc.spec, page_size_padded=None))
+        return out
+
+    anchor_bytes = max(g.page_size_bytes for g in device_groups)
+    candidates: dict[int, dict[str, KVCacheLayerConfig]] = {}
+    for idx, group in enumerate(groups):
+        if group.host_resident or group.pool_id != 0:
+            continue
+        unpadded = unpadded_mamba_layers(group)
+        if unpadded is None:
+            continue
+        unpadded_bytes = sum(lc.spec.page_size_bytes for lc in unpadded.values())
+        if unpadded_bytes * 4 <= anchor_bytes:
+            candidates[idx] = unpadded
+
+    if not candidates or len(candidates) >= len(device_groups):
+        return groups
+
+    assigned: list[KVCacheGroup] = []
+    for idx, group in enumerate(groups):
+        if idx in candidates:
+            unpadded = candidates[idx]
+            unpadded_bytes = sum(lc.spec.page_size_bytes for lc in unpadded.values())
+            logger.info(
+                "Assigning small MambaSpec group %s (%d bytes/block) to device "
+                "pool 1 (pool 0 block size is %d bytes).",
+                group.layer_names,
+                unpadded_bytes,
+                anchor_bytes,
+            )
+            assigned.append(KVCacheGroup.from_layers(unpadded, pool_id=1))
+        else:
+            assigned.append(group)
+    return assigned
 
 
 def _largest_divisor_at_most(value: int, limit: int) -> int:
@@ -1034,7 +1157,7 @@ def get_kv_cache_groups(
             hidden = replace(layer_configs[name], spec=aligned)
             groups.append(KVCacheGroup.from_layers({name: hidden}))
 
-    return groups
+    return _assign_small_state_pool(vllm_config, groups, layer_configs)
 
 
 def get_kv_cache_groups_from_builder(
@@ -1101,7 +1224,11 @@ def _max_memory_usage_bytes_from_groups(
     Each group independently claims blocks from the shared pool, so a request consumes
     the sum of the per-group block counts, i.e. `bytes_per_block * total_blocks`.
     """
-    kv_cache_groups = [group for group in kv_cache_groups if not group.host_resident]
+    kv_cache_groups = [
+        group
+        for group in kv_cache_groups
+        if not group.host_resident and group.pool_id == 0
+    ]
     if not kv_cache_groups:
         return 0
 
@@ -1357,6 +1484,91 @@ def get_pipeline_stages(
     )
 
 
+def _plan_extra_device_pools(
+    builder: KVCacheConfigBuilder,
+    vllm_config: VllmConfig,
+    projected_groups_per_worker: list[list[KVCacheGroup]],
+    available_memory: list[int],
+    *,
+    deduct_from_available_memory: bool,
+) -> tuple[dict[int, int], list[int]]:
+    """Size any extra device pools (`pool_id > 0`) and deduct them from pool 0."""
+    extra_pool_ids = sorted(
+        {
+            group.pool_id
+            for groups in projected_groups_per_worker
+            for group in groups
+            if not group.host_resident and group.pool_id > 0
+        }
+    )
+    if not extra_pool_ids:
+        return {}, available_memory
+
+    multiplier = 2 if vllm_config.cache_config.enable_prefix_caching else 1
+    extra_pool_num_blocks: dict[int, int] = {}
+    pool_bytes_by_worker: list[int] = [0] * len(available_memory)
+
+    for pool_id in extra_pool_ids:
+        worker_desired: list[int] = []
+        worker_bytes_per_block: dict[int, int] = {}
+        for w_idx, (groups, avail_mem) in enumerate(
+            zip(projected_groups_per_worker, available_memory)
+        ):
+            pool_groups = [
+                g for g in groups if not g.host_resident and g.pool_id == pool_id
+            ]
+            if not pool_groups:
+                continue
+            pool0_groups = [g for g in groups if not g.host_resident and g.pool_id == 0]
+            bytes_per_block_p = _pool_bytes_per_block(
+                vllm_config, groups, pool_id=pool_id
+            )
+            worker_bytes_per_block[w_idx] = bytes_per_block_p
+            blocks_per_req_p = sum(
+                g.max_allocated_blocks_per_request(vllm_config) for g in pool_groups
+            )
+            bytes_per_block_0 = (
+                _pool_bytes_per_block_from_builder(builder, vllm_config, pool0_groups)
+                if pool0_groups
+                else bytes_per_block_p
+            )
+            min_pool0_blocks_per_req = sum(
+                g.max_allocated_blocks_per_request(vllm_config)
+                if issubclass(g.manager_cls, (MambaManager, CircularBufferManager))
+                else 1
+                for g in pool0_groups
+            )
+            max_pool0_reqs = max(
+                1,
+                max(avail_mem, 0)
+                // max(bytes_per_block_0, 1)
+                // max(min_pool0_blocks_per_req, 1),
+            )
+            target_reqs = min(vllm_config.scheduler_config.max_num_seqs, max_pool0_reqs)
+            desired = 1 + target_reqs * blocks_per_req_p * multiplier
+            if deduct_from_available_memory and avail_mem > 0:
+                budget_blocks = max(
+                    1 + blocks_per_req_p,
+                    (avail_mem // 4) // max(bytes_per_block_p, 1),
+                )
+                desired = min(desired, budget_blocks)
+            worker_desired.append(desired)
+
+        num_blocks_p = min(worker_desired)
+        extra_pool_num_blocks[pool_id] = num_blocks_p
+        for w_idx, bpb in worker_bytes_per_block.items():
+            pool_bytes_by_worker[w_idx] += num_blocks_p * bpb
+
+    if not deduct_from_available_memory:
+        return extra_pool_num_blocks, available_memory
+
+    adjusted_memory = [
+        avail_mem - pool_bytes
+        for avail_mem, pool_bytes in zip(available_memory, pool_bytes_by_worker)
+    ]
+    return extra_pool_num_blocks, adjusted_memory
+
+
 def get_kv_cache_configs(
     vllm_config: VllmConfig,
     layer_configs: list[dict[str, KVCacheLayerConfig]],
@@ -1428,6 +1640,14 @@ def get_kv_cache_configs(
             adjusted_memory.append(override * bytes_per_block)
         available_memory = adjusted_memory
 
+    extra_pool_num_blocks, available_memory = _plan_extra_device_pools(
+        builder,
+        vllm_config,
+        projected_groups_per_worker,
+        available_memory,
+        deduct_from_available_memory=(override is None),
+    )
+
     # Reserve the null block BlockPool permanently holds back, so auto-fit and
     # the capacity check both plan against usable blocks. Allocation below
     # still uses the full memory.
@@ -1464,11 +1684,29 @@ def get_kv_cache_configs(
         num_blocks = (
             available_memory_one_worker // bytes_per_block if projected_groups else 1
         )
-        kv_cache_configs.append(
-            builder.get_kv_cache_config_from_groups(
-                vllm_config, projected_groups, num_blocks
-            )
+        worker_extra_pools = (
+            {
+                pid: extra_pool_num_blocks[pid]
+                for pid in {g.pool_id for g in projected_groups if g.pool_id > 0}
+            }
+            if extra_pool_num_blocks
+            else None
         )
+        if worker_extra_pools:
+            kv_cache_configs.append(
+                get_kv_cache_config_from_groups(
+                    vllm_config,
+                    projected_groups,
+                    num_blocks,
+                    extra_pool_num_blocks=worker_extra_pools,
+                )
+            )
+        else:
+            kv_cache_configs.append(
+                builder.get_kv_cache_config_from_groups(
+                    vllm_config, projected_groups, num_blocks
+                )
+            )
 
     # Change the num_blocks of each rank to the smallest among all ranks.
     # We also need to shrink the tensor size proportionally to avoid
@@ -1481,11 +1719,19 @@ def get_kv_cache_configs(
             continue
         # Re-plan with exactly the smallest rank's block count, so strides and
         # offsets stay consistent with the shrunken allocation.
-        kv_cache_configs[i] = builder.get_kv_cache_config_from_groups(
-            vllm_config,
-            kv_cache_config.kv_cache_groups,
-            min_num_blocks,
-        )
+        if kv_cache_config.extra_pool_num_blocks:
+            kv_cache_configs[i] = get_kv_cache_config_from_groups(
+                vllm_config,
+                kv_cache_config.kv_cache_groups,
+                min_num_blocks,
+                extra_pool_num_blocks=kv_cache_config.extra_pool_num_blocks,
+            )
+        else:
+            kv_cache_configs[i] = builder.get_kv_cache_config_from_groups(
+                vllm_config,
+                kv_cache_config.kv_cache_groups,
+                min_num_blocks,
+            )
 
     for kv_cache_config in kv_cache_configs:
         kv_cache_config.kv_tp_replicas = kv_cache_groups_tp_replicas(
@@ -1631,7 +1877,7 @@ def shrink_kv_cache_configs(
         assert num_blocks <= kv_cache_config.num_blocks
         kv_cache_config.kv_cache_tensors = [
             tensor
-            if tensor.host_resident
+            if tensor.host_resident or tensor.pool_id > 0
             else replace(
                 tensor, size=num_blocks * tensor.size // kv_cache_config.num_blocks
             )

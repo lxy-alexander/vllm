@@ -612,19 +612,29 @@ def allocate_kv_cache(
     if not kv_cache_config.kv_cache_tensors:
         return {}
 
-    sizes = {tensor.size for tensor in kv_cache_config.kv_cache_tensors}
-    assert len(sizes) == 1, "KV cache tensors must share one backing allocation."
-    raw_size = sizes.pop()
+    tensors_by_pool: dict[int, list[KVCacheTensor]] = {}
+    for tensor in kv_cache_config.kv_cache_tensors:
+        tensors_by_pool.setdefault(tensor.pool_id, []).append(tensor)
+
     # Create the wvSplitKrc workspaces before the backing allocation and any capture.
     if current_platform.is_rocm():
         warmup_rocm_skinny_gemm_workspaces(device)
-    if allocate is not None:
-        buf = allocate(raw_size)
-    else:
-        buf = _allocate_kv_cache_buffer(raw_size, device)
+
+    bufs_by_pool: dict[int, torch.Tensor] = {}
+    for pool_id, pool_tensors in tensors_by_pool.items():
+        sizes = {tensor.size for tensor in pool_tensors}
+        assert len(sizes) == 1, (
+            f"KV cache tensors in pool {pool_id} must share one backing allocation."
+        )
+        raw_size = sizes.pop()
+        if pool_id == 0 and allocate is not None:
+            bufs_by_pool[pool_id] = allocate(raw_size)
+        else:
+            bufs_by_pool[pool_id] = _allocate_kv_cache_buffer(raw_size, device)
 
     kv_caches: dict[str, torch.Tensor] = {}
     for tensor in kv_cache_config.kv_cache_tensors:
+        buf = bufs_by_pool[tensor.pool_id]
         group_id, spec = layer_spec_for_tensor(kv_cache_config, tensor)
         if not spec.has_layer_views:
             kv_caches.update((name, buf) for name in tensor.layers)
